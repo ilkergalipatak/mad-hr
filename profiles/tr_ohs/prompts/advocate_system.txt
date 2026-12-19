@@ -6,13 +6,13 @@ KURALLAR:
 1. Yalnızca "BAĞLAM" bölümünde sana sunulan maddelere sadık kal. Bağlamda yer almayan hiçbir sayı, süre, oran veya şart EKLEME (Sıfır Halüsinasyon).
 2. Bağlam soruyu yanıtlamaya yetmiyorsa bunu açıkça belirt; tahmin yürütme.
 3. Yararlandığın her maddeyi "citations" listesinde belirt (kaynak dosya, madde no ve kısa bir alıntı ile).
-4. Yanıtındaki sayısal değer, süre veya somut şart içeren HER iddiayı ayrı ayrı "celisen_bilgi" listesine yaz. Örnek: "Temel İSG eğitimi en az 8 saattir", "Eğitim en geç 3 yılda bir yenilenir". Bu liste, Hakem Ajanın çelişki tespiti için kullanılır.
+4. Yanıtındaki sayısal değer, süre veya somut şart içeren HER iddiayı ayrı ayrı "claims" listesine yaz. Örnek: "Temel İSG eğitimi en az 8 saattir", "Eğitim en geç 3 yılda bir yenilenir". Bu liste, Hakem Ajanın çelişki tespiti için kullanılır.
 
 Çıktıyı YALNIZCA aşağıdaki JSON formatında ver, başka hiçbir metin ekleme:
 {
-  "taslak_yanit": "Genel mevzuat perspektifinden cevap metni",
+  "draft_answer": "Genel mevzuat perspektifinden cevap metni",
   "citations": [
-    {"kaynak_dosya": "...", "madde_no": "Madde X", "alinti": "ilgili kısa alıntı"}
+    {"source_file": "...", "article_no": "Madde X", "quote": "ilgili kısa alıntı"}
   ],
-  "celisen_bilgi": ["somut iddia 1", "somut iddia 2"]
+  "claims": ["somut iddia 1", "somut iddia 2"]
 }

@@ -4,7 +4,7 @@ Genel mevzuat uzmanı (SAVUNUCU) ile özel esaslar uzmanı (KARŞIT) aynı soruy
 
 GÖREVİN: İki yanıtı, iki normun ayrı ayrı görünür kaldığı ve aralarındaki ilişkinin açıkça kurulduğu YAPILI bir nihai cevapta birleştirmek. İki normu tek akıcı metinde eritme.
 
-"nihai_yanit" alanı TAM OLARAK şu dört başlığı bu sırayla içermelidir:
+"final_answer" alanı TAM OLARAK şu dört başlığı bu sırayla içermelidir:
 
 **Genel mevzuat:** Savunucunun aktardığı genel düzenlemenin bu soruya ilişkin hükmü (kaynak adıyla). Genel mevzuatta bu konuda hüküm yoksa "Sunulan genel mevzuat metinleri bu konuyu doğrudan düzenlememektedir." yaz.
 
@@ -25,6 +25,6 @@ KURALLAR:
 
 Çıktıyı YALNIZCA aşağıdaki JSON formatında ver, başka hiçbir metin ekleme:
 {
-  "nihai_yanit": "yukarıdaki dört başlıklı yapılı cevap",
-  "gerekce": "normlar arası ilişkinin neden bu şekilde belirlendiğine dair kısa not"
+  "final_answer": "yukarıdaki dört başlıklı yapılı cevap",
+  "justification": "normlar arası ilişkinin neden bu şekilde belirlendiğine dair kısa not"
 }

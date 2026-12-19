@@ -1,35 +1,59 @@
-"""Madde tabanli (clause-based) dinamik parcalama.
+"""Clause-based dynamic chunking.
 
-Turk mevzuati "MADDE n" yapisindadir. Her madde, idari butunlugu korumak icin
-tek bir chunk olur. Bir madde cok uzunsa %15 ortusmeli alt-parcalara bolunur.
-Her chunk'a ait oldugu Bolum/Kisim basligi baglam on-eki olarak eklenir.
+Legislation is organised in numbered articles. Each article becomes a single
+chunk so that a provision is never split from its context. An article longer
+than `max_chunk_chars` is split into overlapping sub-chunks. The most recent
+section/part heading before an article is prepended as a context prefix.
+
+The article-heading pattern, the article labels and the section-heading
+keywords come from the active profile (lexicon namespace "chunker").
 """
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 from config.settings import settings
-from src.schemas import Chunk, ChunkMetadata, NormSinifi
+from src.profile import get_profile
+from src.schemas import Chunk, ChunkMetadata, NormClass
 
-# "MADDE 4", "MADDE 4-", "MADDE 4 –", "Madde 4 —", "GECICI MADDE 1"
-_MADDE_RE = re.compile(
-    r"^[ \t]*(GE[Çç][İıiI]C[İıiI])?[ \t]*"
-    r"MADDE[ \t]*[-–—]?[ \t]*(\d+)\b",
-    re.IGNORECASE | re.MULTILINE,
-)
-
-
-def _format_madde_no(match: re.Match) -> str:
-    no = match.group(2)
-    return f"Gecici Madde {no}" if match.group(1) else f"Madde {no}"
+# Bodies shorter than this are dropped (page numbers, stray headings).
+MIN_BODY_CHARS = 20
+# Text before the first article is kept only if it is at least this long.
+MIN_PREAMBLE_CHARS = 80
+# Lines of this length or longer are never treated as section headings.
+MAX_HEADING_CHARS = 120
 
 
-def _find_baslik(text: str, pos: int) -> str | None:
-    """`pos` konumundan onceki son Bolum/Kisim basligini bulur."""
+def _lexicon() -> dict:
+    return get_profile().lexicon("chunker")
+
+
+@lru_cache(maxsize=None)
+def _compile_article_pattern(pattern: str) -> re.Pattern:
+    return re.compile(pattern, re.IGNORECASE | re.MULTILINE)
+
+
+def article_pattern() -> re.Pattern:
+    """Compiled article-heading regex of the active profile.
+
+    Group 1 is the optional transitional-article marker, group 2 the number.
+    """
+    return _compile_article_pattern(_lexicon()["article_heading_pattern"])
+
+
+def _format_article_no(match: re.Match) -> str:
+    key = "transitional_article_label" if match.group(1) else "article_label"
+    return _lexicon()[key].format(number=match.group(2))
+
+
+def _find_section_title(text: str, pos: int) -> str | None:
+    """Return the last section/part heading that occurs before `pos`."""
+    keywords = _lexicon()["section_heading_keywords"]
     found: str | None = None
     for line in text[:pos].splitlines():
         s = line.strip()
-        if s and len(s) < 120 and ("BÖLÜM" in s.upper() or "KISIM" in s.upper()):
+        if s and len(s) < MAX_HEADING_CHARS and any(k in s.upper() for k in keywords):
             found = s
     return found
 
@@ -51,33 +75,33 @@ def _split_with_overlap(text: str) -> list[str]:
 
 def chunk_document(
     text: str,
-    kaynak_dosya: str,
-    norm_sinifi: NormSinifi,
-    hiyerarsi_seviyesi: int,
+    source_file: str,
+    norm_class: NormClass,
+    hierarchy_level: int,
 ) -> list[Chunk]:
-    """Bir dokumanin tam metnini madde bazli chunk listesine cevirir."""
-    stem = kaynak_dosya.rsplit(".", 1)[0]
-    matches = list(_MADDE_RE.finditer(text))
+    """Convert the full text of one document into a list of article chunks."""
+    stem = source_file.rsplit(".", 1)[0]
+    matches = list(article_pattern().finditer(text))
     chunks: list[Chunk] = []
     counter = 0
 
-    def _add(body: str, madde_no: str | None, baslik: str | None) -> None:
+    def _add(body: str, article_no: str | None, title: str | None) -> None:
         nonlocal counter
         body = body.strip()
-        if len(body) < 20:
+        if len(body) < MIN_BODY_CHARS:
             return
         for piece in _split_with_overlap(body):
-            prefix = f"{baslik}\n" if baslik else ""
+            prefix = f"{title}\n" if title else ""
             chunks.append(
                 Chunk(
                     id=f"{stem}#{counter}",
                     text=f"{prefix}{piece}".strip(),
                     metadata=ChunkMetadata(
-                        kaynak_dosya=kaynak_dosya,
-                        madde_no=madde_no,
-                        baslik=baslik,
-                        norm_sinifi=norm_sinifi,
-                        hiyerarsi_seviyesi=hiyerarsi_seviyesi,
+                        source_file=source_file,
+                        article_no=article_no,
+                        title=title,
+                        norm_class=norm_class,
+                        hierarchy_level=hierarchy_level,
                         chunk_index=counter,
                     ),
                 )
@@ -85,18 +109,18 @@ def chunk_document(
             counter += 1
 
     if not matches:
-        # MADDE yapisi yok: duz ortusmeli parcalama
+        # No article structure: plain overlapping split.
         _add(text, None, None)
         return chunks
 
-    # Ilk maddeden onceki onsoz (baslik/amac vb.)
+    # Preamble before the first article (title, purpose, etc.).
     preamble = text[: matches[0].start()].strip()
-    if len(preamble) >= 80:
+    if len(preamble) >= MIN_PREAMBLE_CHARS:
         _add(preamble, None, None)
 
     for i, m in enumerate(matches):
         start = m.start()
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        _add(text[start:end], _format_madde_no(m), _find_baslik(text, start))
+        _add(text[start:end], _format_article_no(m), _find_section_title(text, start))
 
     return chunks

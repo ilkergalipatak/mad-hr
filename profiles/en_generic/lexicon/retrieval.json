@@ -1,0 +1,6 @@
+{
+  "_doc": "Retrieval (src/retrieval/retriever.py). norm_relation_pattern (compiled with IGNORECASE, searched on the raw chunk text) detects statements that a special provision does not replace a general obligation; used by relation-aware slot reservation. sample_query and norm_relation_example are test fixtures (a retrieval query, and a sentence the relation pattern must match).",
+  "norm_relation_pattern": "(?:does|do|shall)\\s+not\\s+(?:replace|substitute|supersede)|(?:is|are)\\s+not\\s+a\\s+substitute\\s+for|(?:does|do|shall)\\s+not\\s+take\\s+the\\s+place\\s+of|(?:(?:is|are)\\s+not|shall\\s+not\\s+be)\\s+(?:deemed|considered)\\s+sufficient|without\\s+prejudice\\s+to",
+  "sample_query": "occupational health and safety training",
+  "norm_relation_example": "This checklist does not replace the employer's duty to carry out a risk assessment."
+}

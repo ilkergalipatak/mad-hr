@@ -1,14 +1,14 @@
-"""Cross-encoder yeniden siralama (rerank) katmani.
+"""Cross-encoder reranking layer.
 
-Neden gerekli: bi-encoder (e5) araması sorgu ve belgeyi ayri ayri gomer;
-sorgu-belge etkilesimini goremez. Cok-koleksiyonlu bir mimaride bu, yanlis
-koleksiyondan gelen yuzeysel benzer parcalarin baglama girmesine yol acar
-(olculen sonuc: context_precision 0.27). Cross-encoder cifti birlikte
-degerlendirdigi icin aday havuzunu bu asamada budamak, baglam kalitesini
-bi-encoder skorundan belirgin sekilde iyilestirir.
+Why: a bi-encoder (e5) embeds the query and the passage separately and cannot
+see their interaction. In a multi-collection setup this lets superficially
+similar chunks from the wrong collection into the context. A cross-encoder
+scores the pair jointly, so pruning the candidate pool at this stage improves
+context quality over the bi-encoder score.
 
-Model indirilemez veya GPU acilamazsa `None` doner; cagiran taraf RRF
-skoruna geri duser ve durum loglanir (sessiz degradasyon yok).
+If the model cannot be downloaded or loaded, `Reranker.get()` returns `None`;
+the caller falls back to the RRF/bi-encoder score and the event is logged
+(no silent degradation).
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 class Reranker:
-    """Tekil (singleton) cross-encoder sarmalayici."""
+    """Singleton cross-encoder wrapper."""
 
     _instance: "Reranker | None" = None
     _load_failed: bool = False
@@ -35,20 +35,20 @@ class Reranker:
                 max_length=settings.reranker_max_length,
                 device=device,
             )
-        except Exception as exc:  # noqa: BLE001 - GPU yoksa CPU'ya dus
+        except Exception as exc:  # noqa: BLE001 - fall back to CPU without a GPU
             logger.warning(
-                "Reranker cihazi '%s' acilamadi (%s), CPU'ya dusuluyor", device, exc
+                "Could not open reranker device '%s' (%s), falling back to CPU", device, exc
             )
             self.model = CrossEncoder(
                 settings.reranker_model,
                 max_length=settings.reranker_max_length,
                 device="cpu",
             )
-        logger.info("Reranker yuklendi: %s", settings.reranker_model)
+        logger.info("Reranker loaded: %s", settings.reranker_model)
 
     @classmethod
     def get(cls) -> "Reranker | None":
-        """Yuklenebiliyorsa ornegi, yuklenemiyorsa None doner."""
+        """Return the instance if it can be loaded, otherwise None."""
         if not settings.use_reranker:
             return None
         if cls._load_failed:
@@ -59,8 +59,8 @@ class Reranker:
             except Exception as exc:  # noqa: BLE001
                 cls._load_failed = True
                 logger.warning(
-                    "Reranker yuklenemedi (%s). RRF skoruna geri dusuluyor; "
-                    "sonuclarda rerank katkisi olmayacak.",
+                    "Reranker could not be loaded (%s). Falling back to RRF scores; "
+                    "results will have no rerank contribution.",
                     exc,
                 )
                 return None

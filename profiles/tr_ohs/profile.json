@@ -1,0 +1,21 @@
+{
+  "language": "tr",
+  "description": "Turkish occupational health and safety legislation. Reproduces the configuration reported in the paper.",
+  "texts": {
+    "user_question": "KULLANICI SORUSU:\n{question}",
+    "no_context": "(İlgili madde bulunamadı.)",
+    "context_item": "[{index}] ({ref})\n{text}",
+    "side_block": "=== {label} ({description}) ===\nTaslak yanit:\n{draft}\n\nSomut iddialar:\n{claims}\n\nDayanak dosyalar: {sources}\n",
+    "not_specified": "(belirtilmedi)",
+    "advocate_label": "SAVUNUCU",
+    "advocate_description": "genel mevzuat — kanun/genel yonetmelik",
+    "opponent_label": "KARSIT",
+    "opponent_description": "ozel esaslar — sektor/tehlike sinifi ozel hukum",
+    "general_tag": "GENEL",
+    "special_tag": "OZEL",
+    "evidence_header": "=== {tag} TARAFININ HAM KANITI ===\n",
+    "evidence_item": "[{tag}-{index}] ({ref})\n{text}",
+    "detected_conflicts_header": "\n\nTESPİT EDİLEN ÇELİŞKİLER:\n",
+    "gate_only_instruction": "Yönlendirici kapı, GENEL ve ÖZEL hükümlerin bu soruda birbirini etkilediğini bildirdi; somut nokta çıkarılamadı. İki hükmü aynı konu üzerinden karşılaştır ve aralarındaki norm ilişkisini (lex specialis, koruyucu taban, sessizlik veya birlikte uygulama) belirleyerek uygulanacak hükmü ver."
+  }
+}

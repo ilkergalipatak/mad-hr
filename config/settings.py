@@ -17,6 +17,12 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    # --- Profile: language/domain resources (prompts, patterns, texts) ---
+    # "tr_ohs" reproduces the paper (Turkish OHS legislation);
+    # "en_generic" is a template for English corpora. See profiles/README.md.
+    profile: str = "tr_ohs"
+    profiles_dir: Path = PROJECT_ROOT / "profiles"
+
     # --- LLM (any OpenAI-compatible server, e.g. vLLM) ---
     llm_base_url: str = "your-url"
     llm_api_key: str = ""
@@ -38,8 +44,8 @@ class Settings(BaseSettings):
 
     # --- Vector store (two separate collections) ---
     chroma_path: Path = PROJECT_ROOT / "data" / "chroma"
-    collection_genel: str = "koleksiyon_genel_mevzuat"   # general legislation
-    collection_ozel: str = "koleksiyon_ozel_esaslar"     # special provisions
+    collection_general: str = "general_collection"   # general framework norms
+    collection_special: str = "special_collection"   # special provisions
 
     # --- Retrieval ---
     top_k: int = 5
@@ -63,7 +69,7 @@ class Settings(BaseSettings):
     # Relation-aware reservation: for questions with a high conflict
     # probability, N slots of the special-provision budget are reserved for the
     # best candidates that contain a norm-relation statement
-    # (e.g. "yerine geçmez" = does not replace).
+    # (e.g. "does not replace"; patterns come from the profile).
     relation_aware_slots: int = 1
 
     # --- Router gate (conflict probability) ---
@@ -87,10 +93,10 @@ class Settings(BaseSettings):
 
     # --- Numeric claim gate (deterministic, pre-release) ---
     use_claim_gate: bool = True
-    # "redakte"   : remove sentences with unsupported numeric claims + warning
-    # "isaretle"  : keep the answer, flag unsupported claims
-    # "cekimser"  : withhold concrete numbers if any claim is unsupported
-    gate_policy: str = "redakte"
+    # "redact"  : remove sentences with unsupported numeric claims + warning
+    # "flag"    : keep the answer, flag unsupported claims
+    # "abstain" : withhold concrete numbers if any claim is unsupported
+    gate_policy: str = "redact"
     # Above this share of unsupported claims the gate always abstains.
     gate_max_unsupported_ratio: float = 0.34
     # Regenerate once with structured feedback when unsupported claims are found.
@@ -104,13 +110,12 @@ class Settings(BaseSettings):
     chunk_overlap_ratio: float = 0.15
 
     # --- Directories ---
-    raw_genel_dir: Path = PROJECT_ROOT / "data" / "raw" / "genel_mevzuat"
-    raw_ozel_dir: Path = PROJECT_ROOT / "data" / "raw" / "ozel_esaslar"
+    raw_general_dir: Path = PROJECT_ROOT / "data" / "raw" / "general"
+    raw_special_dir: Path = PROJECT_ROOT / "data" / "raw" / "special"
     processed_dir: Path = PROJECT_ROOT / "data" / "processed"
-    prompts_dir: Path = PROJECT_ROOT / "src" / "prompts"
 
     def ensure_dirs(self) -> None:
-        for d in (self.chroma_path, self.raw_genel_dir, self.raw_ozel_dir, self.processed_dir):
+        for d in (self.chroma_path, self.raw_general_dir, self.raw_special_dir, self.processed_dir):
             d.mkdir(parents=True, exist_ok=True)
 
 

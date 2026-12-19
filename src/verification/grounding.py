@@ -1,43 +1,63 @@
-"""Yayin oncesi kanit-dogrulama (grounding) adimi - pipeline ve degerlendirme ortak.
+"""Pre-release evidence-grounding pass, shared by the pipeline and evaluation.
 
-Hakem'in nihai cevabi, getirilen kanit parcalarinin TAM METNINE karsi
-cumle cumle denetlenir; kanitta olmayan olgusal bilgi (belge adi/numarasi,
-tehlike sinifi, istatistik, yukumluluk) silinir veya kanittaki ifadeye gore
-duzeltilir. Dort baslik ve norm iliskisi sonucu korunur.
+The judge's final answer is checked sentence by sentence against the FULL TEXT
+of the retrieved evidence; factual content that is not in the evidence
+(document names/numbers, hazard classes, statistics, obligations) is deleted
+or corrected to the evidence wording. The answer headings and the conclusion
+on the relation between norms are kept.
+
+The system prompt comes from the profile prompt "judge_grounding_system"; the
+user-message template and the answer-heading list come from the profile
+lexicon namespace "grounding".
 """
 from __future__ import annotations
 
 import re
-from pathlib import Path
 
-SYSTEM = (Path(__file__).resolve().parents[1] / "prompts" / "judge_grounding_system.txt").read_text(encoding="utf-8")
-BASLIKLAR = ["Genel mevzuat", "Özel esaslar", "Normlar arası ilişki", "Uygulanacak hüküm"]
+from src.profile import get_profile
 
 
-def grounding_user(soru: str, kanitlar: list[str], cevap: str) -> str:
-    k = "\n\n".join(f"[K{i}]\n{t}" for i, t in enumerate(kanitlar, 1)) or "(kanıt yok)"
-    return f"SORU:\n{soru}\n\nKANIT METİNLERİ:\n{k}\n\nTASLAK CEVAP:\n{cevap}"
+def _lexicon() -> dict:
+    return get_profile().lexicon("grounding")
 
 
-def kabul_edilebilir(eski: str, yeni: str) -> bool:
-    """Bozuk ciktiya karsi koruma: bos, asiri kisa veya baslik kaybi -> eskiyi koru."""
-    if not yeni or len(yeni) < 0.25 * len(eski):
+def grounding_user_message(question: str, evidence_texts: list[str], answer: str) -> str:
+    texts = _lexicon()["texts"]
+    evidence = "\n\n".join(
+        texts["evidence_item"].format(index=i, text=t)
+        for i, t in enumerate(evidence_texts, 1)
+    ) or texts["no_evidence"]
+    return texts["user_message"].format(question=question, evidence=evidence, answer=answer)
+
+
+def is_acceptable(old: str, new: str) -> bool:
+    """Guard against broken output: empty, far too short, or a lost answer
+    heading -> keep the old answer."""
+    if not new or len(new) < 0.25 * len(old):
         return False
-    for b in BASLIKLAR:
-        if re.search(re.escape(b), eski, re.I) and not re.search(re.escape(b), yeni, re.I):
+    for heading in _lexicon()["answer_headings"]:
+        pattern = re.escape(heading)
+        if re.search(pattern, old, re.I) and not re.search(pattern, new, re.I):
             return False
     return True
 
 
-async def grounding_uygula(llm, soru: str, kanitlar: list[str], cevap: str) -> tuple[str, bool, list]:
-    """(son_cevap, kabul_edildi, cikarilanlar). Hata/bozuk ciktida taslak korunur."""
-    system = SYSTEM
+async def apply_grounding(
+    llm, question: str, evidence_texts: list[str], answer: str
+) -> tuple[str, bool, list]:
+    """Return (final_answer, accepted, removed_items).
+
+    On an LLM error or a broken output the draft answer is kept.
+    """
+    system = get_profile().prompt("judge_grounding_system")
     try:
-        res = await llm.chat_json(system, grounding_user(soru, kanitlar, cevap))
-        yeni = str(res.get("nihai_yanit", "")).strip()
-        cik = res.get("cikarilan") or []
+        res = await llm.chat_json(
+            system, grounding_user_message(question, evidence_texts, answer)
+        )
+        new = str(res.get("final_answer", "")).strip()
+        removed = res.get("removed") or []
     except Exception as exc:  # noqa: BLE001
-        return cevap, False, [f"HATA: {exc}"]
-    if kabul_edilebilir(cevap, yeni):
-        return yeni, True, cik
-    return cevap, False, cik
+        return answer, False, [f"ERROR: {exc}"]
+    if is_acceptable(answer, new):
+        return new, True, removed
+    return answer, False, removed

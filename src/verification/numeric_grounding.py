@@ -1,266 +1,289 @@
-"""Deterministik sayisal dayanak (numeric grounding) denetimi.
+"""Deterministic numeric grounding check.
 
-NEDEN
------
-Kritik sistemlerde (ISG, hukuk, tibbi) en tehlikeli halusinasyon turu YANLIS
-SAYIdir: "temel egitim en az 8 saat" yerine "16 saat", "6331 sayili Kanun"
-yerine "6631 sayili Kanun", "1,5 metre" yerine "15 metre". Bu tur hatalar
-akici bir metnin icinde gorunmez kalir; LLM-as-judge ise hem pahalidir hem
-tekrarlanabilir degildir (olculen RAGAS test-retest r=0.14).
+Why
+---
+In safety-critical domains (occupational safety, law, medicine) the most
+dangerous hallucination is a WRONG NUMBER: "16 hours" instead of "at least
+8 hours", a mistyped statute number, "15 metres" instead of "1.5 metres".
+Such errors stay invisible inside fluent text, and an LLM-as-judge is both
+expensive and not repeatable.
 
-Bu modul LLM kullanmadan, tamamen deterministik olarak calisir:
-  1. Yanittan sayisal iddialari cikarir (sure, oran, olcum, mevzuat no, madde no)
-  2. Her iddiayi getirilen baglam metinlerinde arar
-  3. Baglamda bulunamayan her iddiayi DESTEKLENMEYEN olarak isaretler
+This module works without an LLM and is fully deterministic:
+  1. Extract numeric claims from an answer (durations, percentages,
+     measurements, statute numbers, article numbers).
+  2. Look up each claim in the retrieved context texts.
+  3. Mark every claim not found in the context as UNSUPPORTED.
 
-Tekrarlanabilir, denetlenebilir ve hakem tarafindan dogrulanabilir. Ayni
-cikarma kurallari tum mimarilere uygulandigi icin cikarma gurultusu
-karsilastirmayi yanlilastirmaz.
+The same extraction rules are applied to every system under comparison, so
+extraction noise does not bias the comparison.
 
-SINIRLAR (makalede belirtilmeli)
-  * Yaziyla yazilmis sayilar ("sekiz saat") kismen desteklenir (1-100 arasi
-    yaygin formlar uretilir).
-  * Baglamda dolayli turetilen degerler (ornek: "iki katina cikar" -> 16)
-    desteklenmeyen sayilir. Bu, kritik sistem perspektifinden DOGRU tarafta
-    kalan bir muhafazakarliktir: turetilmis sayi da alintilanmali.
-  * Metrik "sayisal dayanak" olcer, dogruluk olcmez: baglamda var olan ama
-    soruyla ilgisiz bir sayi desteklenmis sayilir.
+Limitations
+  * Numbers written as words are only partly supported (the profile lists the
+    common word forms).
+  * Values derived indirectly from the context ("doubled" -> 16) count as
+    unsupported. This is conservative on purpose: a derived number should
+    also be quoted.
+  * The metric measures numeric grounding, not correctness: a number that is
+    present in the context but irrelevant to the question counts as supported.
+
+All language-specific resources (unit table, regexes, number words, character
+folding, number format) come from the profile lexicon namespace "numeric".
 """
 from __future__ import annotations
 
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any
 
-# --- Birim eslesme sozlugu: yuzey formu -> kanonik birim ---
-BIRIMLER: dict[str, str] = {
-    # sure
-    "saat": "saat", "sa": "saat", "saatlik": "saat", "saati": "saat",
-    "dakika": "dakika", "dk": "dakika", "dakikalik": "dakika",
-    "gun": "gun", "gunluk": "gun", "gunde": "gun",
-    "hafta": "hafta", "haftalik": "hafta",
-    "ay": "ay", "aylik": "ay", "ayda": "ay",
-    "yil": "yil", "yillik": "yil", "yilda": "yil", "sene": "yil", "senede": "yil",
-    # olcum
-    # metrekare/metrekup, "metre" alternatifinden ONCE eslesmeli (uzun-once
-    # siralama bunu saglar); aksi halde "100 metrekare" -> "100 metre" olurdu.
-    "metrekare": "m2", "metrekup": "m3",
-    "metre": "metre", "m": "metre", "mt": "metre",
-    "santimetre": "cm", "cm": "cm",
-    "milimetre": "mm", "mm": "mm",
-    "kilogram": "kg", "kg": "kg",
-    "ton": "ton",
-    "litre": "litre", "lt": "litre", "l": "litre",
-    "derece": "derece",
-    "lux": "lux", "lx": "lux",
-    "desibel": "db", "db": "db", "dba": "db",
-    "kisi": "kisi", "calisan": "kisi",
-    "defa": "defa", "kez": "defa",
-}
+from src.profile import Profile, get_profile
 
-SURE_BIRIMLERI = {"saat", "dakika", "gun", "hafta", "ay", "yil"}
+# Claim kinds
+DURATION = "duration"
+MEASUREMENT = "measurement"
+PERCENTAGE = "percentage"
+STATUTE = "statute"
+ARTICLE = "article"
 
-_BIRIM_ALTERNATIF = "|".join(
-    sorted((re.escape(k) for k in BIRIMLER), key=len, reverse=True)
-)
-
-# "8 saat", "8 saattir", "16 saatlik", "1,5 metre", "3 yilda"
-# Birimden sonra Turkce cekim eki gelebilir ("saattir", "gunlerde", "yilinda").
-# Bu nedenle birimi takip eden en fazla 7 harflik ek tolere edilir. Sayilarin
-# birim olmadan yakalanmamasi kasitlidir: baglamsiz sayi (madde numarasi,
-# tarih, liste sirasi) yanlis pozitif uretir.
-_SAYI_BIRIM_RE = re.compile(
-    rf"(?<![\w.,])(\d{{1,3}}(?:[.\s]\d{{3}})*(?:[.,]\d+)?)\s*"
-    rf"({_BIRIM_ALTERNATIF})[a-z]{{0,7}}(?![a-z])",
-    re.IGNORECASE,
-)
-_ORAN_RE = re.compile(
-    r"(?:%\s*(\d{1,3}(?:[.,]\d+)?)|(\d{1,3}(?:[.,]\d+)?)\s*%|"
-    r"y[uü]zde\s+(\d{1,3}(?:[.,]\d+)?))",
-    re.IGNORECASE,
-)
-# "6331 sayili", "4857 sayili Kanun"
-_MEVZUAT_RE = re.compile(r"(?<![\w])(\d{3,5})\s*say[ıi]l[ıi]", re.IGNORECASE)
-# "Madde 4", "4. madde", "md. 4"
-_MADDE_RE = re.compile(
-    r"(?:madde\s*(\d{1,3})|(\d{1,3})\s*\.?\s*madde|md\.?\s*(\d{1,3}))",
-    re.IGNORECASE,
-)
-
-# Yaziyla yazilmis sayilar (baglamda "sekiz saat" gecerse eslesme saglanir)
-_YAZIYLA = {
-    1: "bir", 2: "iki", 3: "uc", 4: "dort", 5: "bes", 6: "alti", 7: "yedi",
-    8: "sekiz", 9: "dokuz", 10: "on", 11: "onbir", 12: "oniki", 14: "ondort",
-    15: "onbes", 16: "onalti", 18: "onsekiz", 20: "yirmi", 24: "yirmidort",
-    25: "yirmibes", 30: "otuz", 40: "kirk", 45: "kirkbes", 50: "elli",
-    60: "altmis", 70: "yetmis", 80: "seksen", 90: "doksan", 100: "yuz",
-}
+# Pseudo-units of the claim kinds that have no unit table entry
+PERCENT_UNIT = "percent"
+STATUTE_UNIT = "statute_no"
+ARTICLE_UNIT = "article"
 
 
-def _normalize(text: str) -> str:
-    """Turkce karakterleri sadelestirir, bosluklari tekilleştirir."""
+@dataclass(frozen=True)
+class NumericLexicon:
+    """Compiled numeric resources of one profile."""
+
+    folding: tuple[tuple[str, str], ...]
+    units: dict[str, str]
+    duration_units: frozenset[str]
+    decimal_separator: str
+    thousands_separator: str
+    quantity_re: re.Pattern
+    percent_re: re.Pattern
+    statute_re: re.Pattern
+    article_re: re.Pattern
+    percent_surfaces: tuple[str, ...]
+    statute_surfaces: tuple[str, ...]
+    article_surfaces: tuple[str, ...]
+    number_words: dict[int, str]
+
+
+@lru_cache(maxsize=None)
+def _compile(profile: Profile) -> NumericLexicon:
+    lex: dict[str, Any] = profile.lexicon("numeric")
+    units: dict[str, str] = dict(lex["units"])
+    # Longest surface first, so that e.g. "square metre" wins over "metre".
+    unit_alternation = "|".join(
+        sorted((re.escape(k) for k in units), key=len, reverse=True)
+    )
+    # A unit may be followed by a short inflectional suffix ("hours",
+    # agglutinative case endings). Bare numbers without a unit are not
+    # captured on purpose: a number without context (article number, date,
+    # list index) produces false positives.
+    quantity = (
+        r"(?<![\w.,])(" + lex["number_pattern"] + r")\s*("
+        + unit_alternation + r")" + lex["unit_suffix_pattern"]
+    )
+    return NumericLexicon(
+        folding=tuple((k, v) for k, v in lex.get("char_folding", {}).items()),
+        units=units,
+        duration_units=frozenset(lex["duration_units"]),
+        decimal_separator=lex["decimal_separator"],
+        thousands_separator=lex["thousands_separator"],
+        quantity_re=re.compile(quantity, re.IGNORECASE),
+        percent_re=re.compile(lex["percent_pattern"], re.IGNORECASE),
+        statute_re=re.compile(lex["statute_pattern"], re.IGNORECASE),
+        article_re=re.compile(lex["article_pattern"], re.IGNORECASE),
+        percent_surfaces=tuple(lex["percent_surfaces"]),
+        statute_surfaces=tuple(lex["statute_surfaces"]),
+        article_surfaces=tuple(lex["article_surfaces"]),
+        number_words={int(k): v for k, v in lex.get("number_words", {}).items()},
+    )
+
+
+def numeric_lexicon() -> NumericLexicon:
+    """Compiled numeric resources of the active profile."""
+    return _compile(get_profile())
+
+
+def unit_table() -> dict[str, str]:
+    """Surface form -> canonical unit."""
+    return numeric_lexicon().units
+
+
+def duration_units() -> frozenset[str]:
+    """Canonical units that denote a duration."""
+    return numeric_lexicon().duration_units
+
+
+def quantity_regex() -> re.Pattern:
+    """Regex for "<number> <unit>"; group 1 = number, group 2 = unit surface."""
+    return numeric_lexicon().quantity_re
+
+
+def normalize_text(text: str) -> str:
+    """Lowercase, fold language-specific characters, strip diacritics and
+    collapse whitespace."""
     t = (text or "").lower()
-    t = t.replace("ı", "i").replace("İ", "i").replace("ş", "s").replace("ğ", "g")
-    t = t.replace("ü", "u").replace("ö", "o").replace("ç", "c")
+    for src, dst in numeric_lexicon().folding:
+        t = t.replace(src, dst)
     t = unicodedata.normalize("NFKD", t)
     t = "".join(c for c in t if not unicodedata.combining(c))
     return re.sub(r"\s+", " ", t)
 
 
-def _sayi_coz(raw: str) -> float | None:
-    """'1.500', '1,5', '8' -> float."""
+def parse_number(raw: str) -> float | None:
+    """Parse a number written in the profile's number format ('1.500', '1,5')."""
+    lex = numeric_lexicon()
+    dec, thou = lex.decimal_separator, lex.thousands_separator
     s = raw.strip().replace(" ", "")
-    # Binlik ayirici olarak nokta, ondalik olarak virgul (TR)
-    if "," in s:
-        s = s.replace(".", "").replace(",", ".")
-    elif s.count(".") == 1 and len(s.split(".")[1]) == 3:
-        s = s.replace(".", "")  # 1.500 -> 1500
+    if dec in s:
+        s = s.replace(thou, "").replace(dec, ".")
+    elif s.count(thou) == 1 and len(s.split(thou)[1]) == 3:
+        s = s.replace(thou, "")  # thousands separator only: 1.500 -> 1500
     try:
         return float(s)
     except ValueError:
         return None
 
 
-def _sayi_yuzeyleri(deger: float) -> list[str]:
-    """Bir sayinin baglamda arayacagimiz yuzey formlari."""
+def number_surfaces(value: float) -> list[str]:
+    """Surface forms of a number to look for in the context."""
+    lex = numeric_lexicon()
     out: list[str] = []
-    if deger.is_integer():
-        tam = int(deger)
-        out.append(str(tam))
-        if tam >= 1000:
-            out.append(f"{tam // 1000}.{tam % 1000:03d}")  # 1.500
-        if tam in _YAZIYLA:
-            out.append(_YAZIYLA[tam])
+    if value.is_integer():
+        whole = int(value)
+        out.append(str(whole))
+        if whole >= 1000:
+            out.append(f"{whole // 1000}{lex.thousands_separator}{whole % 1000:03d}")
+        if whole in lex.number_words:
+            out.append(lex.number_words[whole])
     else:
-        out.append(f"{deger:g}".replace(".", ","))
-        out.append(f"{deger:g}")
+        out.append(f"{value:g}".replace(".", lex.decimal_separator))
+        out.append(f"{value:g}")
     return out
 
 
 @dataclass(frozen=True)
-class SayisalIddia:
-    tip: str          # sure | oran | olcum | mevzuat | madde
-    deger: float
-    birim: str
-    yuzey: str        # yanitta gorunen ham metin
+class NumericClaim:
+    kind: str         # duration | percentage | measurement | statute | article
+    value: float
+    unit: str
+    surface: str      # raw text as it appears in the (normalized) answer
 
-    def anahtar(self) -> tuple[str, float, str]:
-        return (self.tip, self.deger, self.birim)
+    def key(self) -> tuple[str, float, str]:
+        return (self.kind, self.value, self.unit)
 
 
-def iddialari_cikar(yanit: str) -> list[SayisalIddia]:
-    """Yanit metninden sayisal iddialari cikarir (tekilleştirilmis)."""
-    metin = _normalize(yanit)
-    bulunan: dict[tuple[str, float, str], SayisalIddia] = {}
+def _first_group(m: re.Match) -> str | None:
+    return next((g for g in m.groups() if g), None)
 
-    for m in _SAYI_BIRIM_RE.finditer(metin):
-        deger = _sayi_coz(m.group(1))
-        if deger is None:
+
+def extract_claims(answer: str) -> list[NumericClaim]:
+    """Extract numeric claims from an answer (deduplicated)."""
+    lex = numeric_lexicon()
+    text = normalize_text(answer)
+    found: dict[tuple[str, float, str], NumericClaim] = {}
+
+    for m in lex.quantity_re.finditer(text):
+        value = parse_number(m.group(1))
+        if value is None:
             continue
-        birim = BIRIMLER.get(m.group(2).lower())
-        if not birim:
+        unit = lex.units.get(m.group(2).lower())
+        if not unit:
             continue
-        tip = "sure" if birim in SURE_BIRIMLERI else "olcum"
-        it = SayisalIddia(tip, deger, birim, m.group(0).strip())
-        bulunan.setdefault(it.anahtar(), it)
+        kind = DURATION if unit in lex.duration_units else MEASUREMENT
+        claim = NumericClaim(kind, value, unit, m.group(0).strip())
+        found.setdefault(claim.key(), claim)
 
-    for m in _ORAN_RE.finditer(metin):
-        ham = next((g for g in m.groups() if g), None)
-        if ham is None:
-            continue
-        deger = _sayi_coz(ham)
-        if deger is None:
-            continue
-        it = SayisalIddia("oran", deger, "yuzde", m.group(0).strip())
-        bulunan.setdefault(it.anahtar(), it)
+    # Percentages and article references may be written in several forms
+    # (one capture group per form); statute numbers have a single group.
+    for regex, kind, unit, any_group in (
+        (lex.percent_re, PERCENTAGE, PERCENT_UNIT, True),
+        (lex.statute_re, STATUTE, STATUTE_UNIT, False),
+        (lex.article_re, ARTICLE, ARTICLE_UNIT, True),
+    ):
+        for m in regex.finditer(text):
+            raw = _first_group(m) if any_group else m.group(1)
+            if raw is None:
+                continue
+            value = parse_number(raw)
+            if value is None:
+                continue
+            claim = NumericClaim(kind, value, unit, m.group(0).strip())
+            found.setdefault(claim.key(), claim)
 
-    for m in _MEVZUAT_RE.finditer(metin):
-        deger = _sayi_coz(m.group(1))
-        if deger is None:
-            continue
-        it = SayisalIddia("mevzuat", deger, "sayili", m.group(0).strip())
-        bulunan.setdefault(it.anahtar(), it)
-
-    for m in _MADDE_RE.finditer(metin):
-        ham = next((g for g in m.groups() if g), None)
-        if ham is None:
-            continue
-        deger = _sayi_coz(ham)
-        if deger is None:
-            continue
-        it = SayisalIddia("madde", deger, "madde", m.group(0).strip())
-        bulunan.setdefault(it.anahtar(), it)
-
-    return list(bulunan.values())
+    return list(found.values())
 
 
-def _baglam_metni(baglam: list[str] | str | None) -> str:
-    if not baglam:
+def normalize_context(context: list[str] | str | None) -> str:
+    """Normalized, concatenated context text."""
+    if not context:
         return ""
-    if isinstance(baglam, str):
-        return _normalize(baglam)
-    return _normalize("\n".join(str(b) for b in baglam))
+    if isinstance(context, str):
+        return normalize_text(context)
+    return normalize_text("\n".join(str(c) for c in context))
 
 
-def iddia_destekli_mi(
-    iddia: SayisalIddia, baglam_norm: str, pencere: int = 60
+def is_claim_supported(
+    claim: NumericClaim, context_norm: str, window: int = 60
 ) -> bool:
-    """Iddia baglamda destekleniyor mu?
+    """Is the claim supported by the (normalized) context?
 
-    Kural: sayinin bir yuzey formu ile birimin ayni metin penceresinde
-    (varsayilan 60 karakter) gorunmesi gerekir. Pencere kullanilir cunku
-    baglamda "en az 8 (sekiz) saat" gibi araya giren ifadeler olabilir.
-
-    Mevzuat ve madde numaralarinda birim yuzeyi ("sayili"/"madde") araya
-    girmeden gectigi icin daha dar pencere yeterlidir.
+    Rule: a surface form of the number and a surface form of the unit must
+    appear within the same text window (60 characters by default). A window is
+    used because the context may contain intervening words, e.g.
+    "at least 8 (eight) hours".
     """
-    if not baglam_norm:
+    if not context_norm:
         return False
 
-    birim_yuzeyleri = [
-        y for y, kan in BIRIMLER.items() if kan == iddia.birim
-    ] or [iddia.birim]
-    if iddia.tip == "oran":
-        birim_yuzeyleri = ["%", "yuzde"]
-    elif iddia.tip == "mevzuat":
-        birim_yuzeyleri = ["sayili"]
-    elif iddia.tip == "madde":
-        birim_yuzeyleri = ["madde", "md"]
+    lex = numeric_lexicon()
+    unit_surfaces = [
+        s for s, canonical in lex.units.items() if canonical == claim.unit
+    ] or [claim.unit]
+    if claim.kind == PERCENTAGE:
+        unit_surfaces = list(lex.percent_surfaces)
+    elif claim.kind == STATUTE:
+        unit_surfaces = list(lex.statute_surfaces)
+    elif claim.kind == ARTICLE:
+        unit_surfaces = list(lex.article_surfaces)
 
-    for sayi_yuzey in _sayi_yuzeyleri(iddia.deger):
-        for m in re.finditer(re.escape(sayi_yuzey), baglam_norm):
-            bas = max(0, m.start() - pencere)
-            son = min(len(baglam_norm), m.end() + pencere)
-            parca = baglam_norm[bas:son]
-            if any(by in parca for by in birim_yuzeyleri):
+    for number in number_surfaces(claim.value):
+        for m in re.finditer(re.escape(number), context_norm):
+            start = max(0, m.start() - window)
+            end = min(len(context_norm), m.end() + window)
+            segment = context_norm[start:end]
+            if any(u in segment for u in unit_surfaces):
                 return True
     return False
 
 
 @dataclass
-class DayanakRaporu:
-    toplam_iddia: int
-    destekli: int
-    desteklenmeyen: int
-    desteklenmeyen_liste: list[str]
+class GroundingReport:
+    total_claims: int
+    supported: int
+    unsupported: int
+    unsupported_list: list[str]
 
     @property
-    def dayanaksiz_oran(self) -> float:
-        return (
-            self.desteklenmeyen / self.toplam_iddia if self.toplam_iddia else 0.0
-        )
+    def unsupported_ratio(self) -> float:
+        return self.unsupported / self.total_claims if self.total_claims else 0.0
 
 
-def dogrula(yanit: str, baglam: list[str] | str | None) -> DayanakRaporu:
-    """Bir yanitin sayisal dayanagini denetler."""
-    iddialar = iddialari_cikar(yanit)
-    baglam_norm = _baglam_metni(baglam)
-    desteklenmeyen = [
-        it.yuzey for it in iddialar if not iddia_destekli_mi(it, baglam_norm)
+def verify(answer: str, context: list[str] | str | None) -> GroundingReport:
+    """Check the numeric grounding of an answer."""
+    claims = extract_claims(answer)
+    context_norm = normalize_context(context)
+    unsupported = [
+        c.surface for c in claims if not is_claim_supported(c, context_norm)
     ]
-    return DayanakRaporu(
-        toplam_iddia=len(iddialar),
-        destekli=len(iddialar) - len(desteklenmeyen),
-        desteklenmeyen=len(desteklenmeyen),
-        desteklenmeyen_liste=desteklenmeyen,
+    return GroundingReport(
+        total_claims=len(claims),
+        supported=len(claims) - len(unsupported),
+        unsupported=len(unsupported),
+        unsupported_list=unsupported,
     )

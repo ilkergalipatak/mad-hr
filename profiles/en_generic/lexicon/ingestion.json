@@ -1,0 +1,11 @@
+{
+  "_doc": "Document loading and indexing (src/ingestion/pdf_loader.py, src/ingestion/indexer.py). ocr_language is the Tesseract language code. hierarchy_levels are checked in order; the first level whose keyword occurs in the lower-cased file name wins (smaller level = higher-ranking norm). default_hierarchy_level gives the level per norm class when no keyword matches.",
+  "ocr_language": "eng",
+  "hierarchy_levels": [
+    {"level": 1, "name": "act", "keywords": ["act", "statute", "law"]},
+    {"level": 2, "name": "regulation", "keywords": ["regulation", "ordinance"]},
+    {"level": 3, "name": "directive", "keywords": ["directive", "guideline", "guidance", "circular"]},
+    {"level": 4, "name": "special_provision", "keywords": []}
+  ],
+  "default_hierarchy_level": {"general": 2, "special": 4}
+}

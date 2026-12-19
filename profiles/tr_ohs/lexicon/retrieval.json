@@ -1,0 +1,6 @@
+{
+  "_doc": "Retrieval (src/retrieval/retriever.py). norm_relation_pattern (compiled with IGNORECASE, searched on the raw chunk text) detects statements that a special provision does not replace a general obligation; used by relation-aware slot reservation. sample_query and norm_relation_example are test fixtures (a retrieval query, and a sentence the relation pattern must match).",
+  "norm_relation_pattern": "yerine\\s+ge[çc]m[ei]|yerini\\s+alm[aı]|ikame\\s+etm[ei]|yeterli\\s+say[ıi]lm[aı]|yeterli\\s+say[ıi]lam[aı]",
+  "sample_query": "iş sağlığı güvenliği eğitimi",
+  "norm_relation_example": "Bu kontrol listesi, işverenin risk değerlendirmesi yükümlülüğünün yerine geçmez."
+}

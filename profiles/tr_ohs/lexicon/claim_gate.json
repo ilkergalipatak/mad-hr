@@ -1,0 +1,8 @@
+{
+  "texts": {
+    "abstain_message": "Bu soru için sunulan mevzuat parçalarında kesin bir dayanak bulunamadığından somut bir süre/sayı/oran belirtilemiyor. Aşağıdaki hususlar bağlamda desteklenmektedir:\n{supported}\n\nBelirtilmeyen hususlar için ilgili mevzuatın tam metnine veya iş güvenliği uzmanına başvurulmalıdır.",
+    "redaction_note": "\n\n[DOĞRULAMA NOTU] Aşağıdaki sayısal ifadeler sunulan mevzuat parçalarında doğrulanamadığı için yanıttan çıkarılmıştır ve teyit edilmelidir: {claims}",
+    "regeneration_instruction": "Önceki yanıtında aşağıdaki sayısal ifadeler BAĞLAMDA DOĞRULANAMADI:\n{claims}\n\nYanıtı yeniden yaz. Kurallar:\n1. Bağlamda birebir geçmeyen hiçbir sayı, süre, oran, kanun numarası veya madde numarası KULLANMA.\n2. Bir sayıyı bağlamdan gösteremiyorsan o sayıyı hiç yazma; yerine 'bağlamda belirtilmemiştir' de.\n3. Bağlamda desteklenen diğer bilgileri koru.\n4. Kanun/yönetmelik numarasını yalnızca bağlamda geçiyorsa yaz.",
+    "no_supported_claims": "- (bağlamda doğrulanmış sayısal ifade yok)"
+  }
+}

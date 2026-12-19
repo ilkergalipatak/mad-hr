@@ -1,14 +1,13 @@
-"""MAD-HR RAG uctan uca pipeline.
+"""MAD-HR end-to-end pipeline.
 
-Akis:  Router  ->  Ortak Retrieval (fusion + rerank + adaptif butce)
-       ->  (Savunucu || Karsit  - paralel)  ->  Hakem  ->  Nihai Yanit
+Router -> joint retrieval (fusion + rerank + adaptive budget)
+       -> advocate || opponent (parallel)
+       -> deterministic pre-detection
+       -> judge (detection, resolution or synthesis, claim gate, grounding)
 
-v2'de retrieval ajanlarin icinden cikarilip buraya tasindi. Nedeni olcumseldi:
-her ajan kendi koleksiyonundan sabit 5 parca cektiginde, cevabin tek
-koleksiyonda oldugu sorularda diger 5 parca baglama gurultu olarak giriyordu
-(context_precision 0.27; baseline'lar 0.45-0.55). Butceyi ortak dagitmak icin
-arama kararinin iki koleksiyonu birlikte gormesi gerekir. Veri izolasyonu
-korunur: her ajana YALNIZCA kendi koleksiyonunun parcalari verilir.
+Retrieval is done once for both collections so that the context budget can
+be allocated jointly. Data isolation is kept: each agent receives ONLY the
+chunks of its own collection.
 """
 from __future__ import annotations
 
@@ -23,7 +22,7 @@ from src.agents.opponent import OpponentAgent
 from src.orchestrator.router import Router
 from src.retrieval.retriever import Retriever
 from src.schemas import PipelineResult
-from src.verification.conflict_resolver import analiz_et
+from src.verification.conflict_resolver import analyze
 
 logger = logging.getLogger(__name__)
 
@@ -36,93 +35,79 @@ class MADHRPipeline:
         self.opponent = OpponentAgent(self.retriever)
         self.judge = Judge()
 
-    async def run(self, soru: str) -> PipelineResult:
+    async def run(self, question: str) -> PipelineResult:
         t0 = time.perf_counter()
 
-        # 1) Router: soruyu iki kanala yonlendir.
-        #    Onemli: router cikti sorgulari ham soruyu DEGISTIRMEZ, ona eklenir.
-        #    Ablation, yeniden yazilan sorgunun tek basina kullanildiginda
-        #    retrieval'i bozdugunu gosterdi (nDCG 0.3024 vs router'siz 0.3836).
-        router_out = await self.router.route(soru)
+        # 1) Router: one query per collection + conflict probability.
+        #    The router queries are added to the raw question, never replace it.
+        router_out = await self.router.route(question)
 
-        # 2) Kosullu butce: koleksiyon kotasi yalnizca celiski olasiligi esigin
-        #    USTUNDE ise uygulanir. Olculen sebep: kota celiskili sorularda
-        #    precision kaybi yaratmiyor (p=0.46) ama celiskisiz sorularda
-        #    -0.087 kayba yol aciyor (p=8e-61). Kapi calismazsa taban
-        #    konfigurasyon (kota yok) devreye girer ve o zaten naive@10'u tum
-        #    metriklerde geciyor.
-        min_koleksiyon = None  # None -> settings.min_per_collection (taban: 0)
-        if settings.use_conditional_budget and router_out.celiski_olasiligi is not None:
-            if router_out.celiski_olasiligi >= settings.conflict_gate_threshold:
-                min_koleksiyon = settings.conflict_min_per_collection
+        # 2) Conditional budget: the per-collection quota is applied only when
+        #    the conflict probability is at or above the gate threshold. A quota
+        #    costs precision on non-conflicting questions, where the answer
+        #    usually lives in a single collection.
+        min_per_collection = None  # None -> settings.min_per_collection
+        if settings.use_conditional_budget and router_out.conflict_probability is not None:
+            if router_out.conflict_probability >= settings.conflict_gate_threshold:
+                min_per_collection = settings.conflict_min_per_collection
                 logger.info(
-                    "Kosullu butce: celiski olasiligi %.2f >= %.2f -> koleksiyon "
-                    "kotasi %d",
-                    router_out.celiski_olasiligi,
+                    "Conditional budget: conflict probability %.2f >= %.2f -> quota %d per collection",
+                    router_out.conflict_probability,
                     settings.conflict_gate_threshold,
-                    min_koleksiyon,
+                    min_per_collection,
                 )
 
-        # 3) Ortak retrieval: cok-sorgulu RRF + cross-encoder rerank + adaptif butce
-        genel_chunks, ozel_chunks = self.retriever.search_dual(
-            soru,
-            genel_queries=[router_out.genel_sorgu],
-            ozel_queries=[router_out.ozel_sorgu],
-            min_per_collection=min_koleksiyon,
+        # 3) Joint retrieval: multi-query RRF + cross-encoder rerank + adaptive budget.
+        general_chunks, special_chunks = self.retriever.search_dual(
+            question,
+            general_queries=[router_out.general_query],
+            special_queries=[router_out.special_query],
+            min_per_collection=min_per_collection,
         )
-        logger.info(
-            "Retrieval: genel=%d ozel=%d parca", len(genel_chunks), len(ozel_chunks)
-        )
+        logger.info("Retrieval: general=%d special=%d chunks", len(general_chunks), len(special_chunks))
 
-        # 3) Savunucu ve Karsit ajanlari PARALEL calistir
+        # 4) Advocate and opponent run in parallel, each on its own collection.
         t_debate = time.perf_counter()
-        savunucu, karsit = await asyncio.gather(
-            self.advocate.run(soru, chunks=genel_chunks),
-            self.opponent.run(soru, chunks=ozel_chunks),
+        advocate, opponent = await asyncio.gather(
+            self.advocate.run(question, chunks=general_chunks),
+            self.opponent.run(question, chunks=special_chunks),
         )
-        debate_sure = time.perf_counter() - t_debate
         logger.info(
-            "Paralel munazara: %.1fs (savunucu %.1fs | karsit %.1fs)",
-            debate_sure,
-            savunucu.latency_s,
-            karsit.latency_s,
+            "Parallel debate: %.1fs (advocate %.1fs | opponent %.1fs)",
+            time.perf_counter() - t_debate,
+            advocate.latency_s,
+            opponent.latency_s,
         )
 
-        # 4) YAPILI ON TESPIT (deterministik, LLM cagrisi YOK)
-        #    Olculmus gerekce: ilk tam kosumda LLM tek basina 801 celiskili
-        #    soruda 10 tespit uretti (recall 0.012). Deontik kanal precision
-        #    0.647 / specificity 0.995 ile kanita dayali bagimsiz bir sinyal
-        #    sunuyor; Hakem'e hem prompt girdisi hem karar ortagi olarak verilir.
-        yapili = analiz_et(
-            [rc.chunk.text for rc in genel_chunks],
-            [rc.chunk.text for rc in ozel_chunks],
-            [rc.chunk.metadata.kaynak_dosya for rc in genel_chunks],
-            [rc.chunk.metadata.kaynak_dosya for rc in ozel_chunks],
-            soru=soru,
+        # 5) Deterministic pre-detection (no LLM call): numeric and deontic
+        #    channels on the retrieved evidence. Given to the judge both as
+        #    prompt input and as a decision partner.
+        structured = analyze(
+            [rc.chunk.text for rc in general_chunks],
+            [rc.chunk.text for rc in special_chunks],
+            [rc.chunk.metadata.source_file for rc in general_chunks],
+            [rc.chunk.metadata.source_file for rc in special_chunks],
+            question=question,
         )
 
-        # 5) Hakem: kanit temelli celiski tespiti + hiyerarsik cozumleme
+        # 6) Judge: evidence-based detection + hierarchical resolution.
         verdict = await self.judge.deliberate(
-            soru,
-            savunucu,
-            karsit,
-            genel_chunks,
-            ozel_chunks,
-            yapili_rapor=yapili.hakeme_metin(),
-            yapili_celiski=yapili.celiski_var,
-            kapi_olasiligi=router_out.celiski_olasiligi,
+            question,
+            advocate,
+            opponent,
+            general_chunks,
+            special_chunks,
+            structured_report=structured.to_judge_text(),
+            structured_conflict=structured.has_conflict,
+            gate_probability=router_out.conflict_probability,
         )
 
         return PipelineResult(
-            soru=soru,
+            question=question,
             router=router_out,
-            savunucu=savunucu,
-            karsit=karsit,
+            advocate=advocate,
+            opponent=opponent,
             verdict=verdict,
-            toplam_latency_s=round(time.perf_counter() - t0, 2),
-            # Kapi bu soruda kotayi uyguladi mi (None = kapi devre disi veya
-            # router olasilik uretemedi)
-            kota_uygulandi=(
-                None if min_koleksiyon is None else min_koleksiyon > 0
-            ),
+            total_latency_s=round(time.perf_counter() - t0, 2),
+            quota_applied=(None if min_per_collection is None else min_per_collection > 0),
         )

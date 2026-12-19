@@ -1,4 +1,4 @@
-"""Hakem Ajan karar mantigi testleri (sahte LLM ile)."""
+"""Judge decision logic tests with a fake LLM."""
 import pytest
 
 from config.settings import settings
@@ -7,65 +7,75 @@ from src.schemas import AgentResponse
 
 
 class FakeLLM:
-    """Hakemin uc cagri tipini system prompt'a gore ayirt eden sahte LLM."""
+    """Answers the judge's three call types (detect, resolve, synthesis)."""
 
-    def __init__(self, celiski: bool) -> None:
-        self.celiski = celiski
+    def __init__(self, conflict: bool) -> None:
+        self.conflict = conflict
+        self.judge: Judge | None = None
 
     async def chat_json(self, system, user, schema=None):
-        if "ANLAMSAL ÇELİŞKİ" in system:  # asama 1: tespit
-            return {"celiski_var": self.celiski, "celiskili_noktalar": ["8 saat vs 16 saat"]}
-        if "tespit edilmiştir" in system:  # asama 2b: cozumleme
+        if system == self.judge.detect_system:
+            return {"conflict": self.conflict, "confidence": 0.9, "conflict_points": ["8 hours vs 16 hours"]}
+        if system == self.judge.resolve_system:
             return {
-                "nihai_yanit": "Özel esaslar uyarınca 16 saat geçerlidir.",
-                "gecersiz_kilinan": "8 saat",
-                "yururlukteki_hukum": "16 saat",
-                "gerekce": "lex specialis",
+                "final_answer": "According to the special provisions, 16 hours apply.",
+                "overridden_provision": "8 hours",
+                "applicable_provision": "16 hours",
+                "justification": "lex specialis",
             }
-        return {"nihai_yanit": "Sentezlenmiş yanıt.", "gerekce": "birleştirildi"}
+        return {"final_answer": "Synthesised answer.", "justification": "combined"}
 
 
-def _yanit(ajan: str, metin: str) -> AgentResponse:
-    return AgentResponse(ajan=ajan, taslak_yanit=metin)
+def _judge(conflict: bool) -> Judge:
+    llm = FakeLLM(conflict)
+    judge = Judge(llm=llm)
+    llm.judge = judge
+    return judge
+
+
+def _response(agent: str, text: str) -> AgentResponse:
+    return AgentResponse(agent=agent, draft_answer=text)
 
 
 @pytest.fixture
-def kapilar_kapali(monkeypatch):
-    """Karar mantigini izole etmek icin yayin oncesi denetimleri kapat."""
+def gates_off(monkeypatch):
+    """Isolate the decision logic from the pre-release checks."""
     monkeypatch.setattr(settings, "use_claim_gate", False)
     monkeypatch.setattr(settings, "judge_grounding_pass", False)
+    monkeypatch.setattr(settings, "judge_gate_trigger", False)
 
 
 @pytest.mark.asyncio
-async def test_celiski_varsa_ozel_hukum_uygulanir(kapilar_kapali):
-    judge = Judge(llm=FakeLLM(celiski=True))
-    verdict = await judge.deliberate(
-        "soru", _yanit("savunucu", "8 saat"), _yanit("karsit", "16 saat")
+async def test_conflict_applies_special_provision(gates_off):
+    verdict = await _judge(True).deliberate("question", _response("advocate", "8 hours"), _response("opponent", "16 hours"))
+    assert verdict.conflict_detected is True
+    assert "16" in verdict.final_answer
+    assert verdict.applicable_provision == "16 hours"
+    assert verdict.overridden_provision == "8 hours"
+
+
+@pytest.mark.asyncio
+async def test_no_conflict_uses_synthesis(gates_off):
+    verdict = await _judge(False).deliberate("question", _response("advocate", "a"), _response("opponent", "b"))
+    assert verdict.conflict_detected is False
+    assert verdict.final_answer == "Synthesised answer."
+
+
+@pytest.mark.asyncio
+async def test_gate_alone_triggers_resolution(gates_off, monkeypatch):
+    monkeypatch.setattr(settings, "judge_gate_trigger", True)
+    verdict = await _judge(False).deliberate(
+        "question", _response("advocate", "a"), _response("opponent", "b"), gate_probability=0.9
     )
-    assert verdict.celiski_tespit_edildi is True
-    assert "16" in verdict.nihai_yanit
-    assert verdict.yururlukteki_hukum == "16 saat"
-    assert verdict.gecersiz_kilinan == "8 saat"
+    assert verdict.conflict_detected is True
+    assert verdict.detection_trace["gate_triggered"] is True
 
 
 @pytest.mark.asyncio
-async def test_kanitsiz_sayi_sayisal_kapida_yayinlanmaz(monkeypatch):
-    """Kanitta gecmeyen '16 saat' iddiasi sayisal iddia kapisindan gecmemeli."""
+async def test_unsupported_number_is_not_released(monkeypatch, en_profile):
+    """'16 hours' is not in any evidence, so the numeric claim gate must stop it."""
     monkeypatch.setattr(settings, "judge_grounding_pass", False)
-    judge = Judge(llm=FakeLLM(celiski=True))
-    verdict = await judge.deliberate(
-        "soru", _yanit("savunucu", "8 saat"), _yanit("karsit", "16 saat")
-    )
-    assert verdict.dogrulama is not None
-    assert verdict.dogrulama.kapi_karari != "gecti"
-    assert "16 saat geçerlidir" not in verdict.nihai_yanit
-
-
-@pytest.mark.asyncio
-async def test_celiski_yoksa_sentez_uygulanir(kapilar_kapali):
-    judge = Judge(llm=FakeLLM(celiski=False))
-    verdict = await judge.deliberate(
-        "soru", _yanit("savunucu", "a"), _yanit("karsit", "b")
-    )
-    assert verdict.celiski_tespit_edildi is False
-    assert verdict.nihai_yanit == "Sentezlenmiş yanıt."
+    verdict = await _judge(True).deliberate("question", _response("advocate", "8 hours"), _response("opponent", "16 hours"))
+    assert verdict.verification is not None
+    assert verdict.verification.gate_decision != "passed"
+    assert "16 hours apply" not in verdict.final_answer

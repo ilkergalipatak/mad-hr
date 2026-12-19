@@ -1,212 +1,182 @@
-"""Iddia kapisi (claim gate) — kritik sistemler icin yayin oncesi dogrulama.
+"""Claim gate: pre-release verification of numeric claims.
 
-TASARIM GEREKCESI (olculmus veriden)
-------------------------------------
-`evaluation/safety_eval.py` sonuclari (2.001 soru x 9 mimari, deterministik):
+Design rationale
+----------------
+A system that states many concrete numeric obligations (durations, limits,
+statute numbers) is more useful in occupational safety, but every such claim
+is also a chance to be wrong. The per-claim error rate of MAD-HR was measured
+to be at or below that of the baselines; its higher per-answer risk comes from
+COVERAGE, not from a higher tendency to err. The right fix for a critical
+system is therefore not to reduce coverage but to stop unsupported claims
+BEFORE release. Statute numbers are the weakest claim type: they tend to come
+from the model's parametric memory, not from the context.
 
-  mimari        iddia/yanit  iddia ureten %  dayanaksiz YANIT  dayanaksiz IDDIA
-  mad-hr            1.182        55.6%            0.0670           0.0702
-  adaptive_rag      0.866        36.9%            0.0305           0.0825
-  naive             0.572        26.1%            0.0115           0.0716
-  hyde              0.102         8.4%            0.0035           0.0537
+The gate applies this policy before release:
+  1. Verify the numeric claims of the answer deterministically against the
+     context.
+  2. If there are unsupported claims, produce structured feedback for one
+     regeneration attempt (see `regeneration_instruction`).
+  3. If the claims are still unsupported, apply the policy:
+     REDACT | ABSTAIN | FLAG.
+  4. In every case, return the decision as an auditable record.
 
-MAD-HR baseline'lardan 2-11 kat daha fazla SOMUT sayisal yukumluluk soyluyor
-(ISG'de asil ise yarayan cikti bu). Iddia BASINA hata orani ise ortalamanin
-altinda (0.0702). Yani yuksek yanit-basi risk, hata egiliminden degil
-KAPSAMDAN geliyor. Kritik sistem icin dogru cozum kapsami dusurmek degil,
-dayanaksiz iddiayi yayindan ONCE engellemektir.
-
-Tip kirilimi zayif noktayi tam olarak gosteriyor:
-  olcum   %0.4 dayanaksiz (461 iddia)  -> en iyi
-  madde   %0.9 dayanaksiz (345 iddia)  -> en iyi
-  sure    %2.3 dayanaksiz (519 iddia)
-  oran    %15.5
-  mevzuat %14.0 dayanaksiz (814 iddia) -> KRITIK: kanun numaralari parametrik
-                                          hafizadan geliyor, baglamdan degil
-
-Bu kapi, yayin oncesi su politikayi uygular:
-  1. Yanittaki sayisal iddialari baglama karsi deterministik dogrula
-  2. Dayanaksiz iddia varsa -> yeniden uretim icin yapili geri bildirim uret
-  3. Ikinci denemede de dayanaksizsa -> politika: REDAKTE | CEKIMSER | ISARETLE
-  4. Her durumda karar denetlenebilir bir kayit olarak dondurulur
-
-Cekimserlik (abstention) kritik sistemlerde bir basarisizlik degil, guvenlik
-davranisidir: "yeterli dayanak yok, ilgili mevzuat maddesine bakilmali" cevabi,
-uydurulmus bir sureden iyidir. Degerlendirme bu yuzden kapsam-risk egrisi ile
-yapilir (bkz. evaluation/safety_eval.py --gated-projection).
+Abstention is a safety behavior, not a failure: "there is not enough support,
+consult the relevant provision" is better than a fabricated duration. User-
+facing texts come from the profile lexicon namespace "claim_gate".
 """
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 
 from config.settings import settings
+from src.profile import get_profile
 from src.verification.numeric_grounding import (
-    SayisalIddia,
-    _baglam_metni,
-    iddia_destekli_mi,
-    iddialari_cikar,
+    NumericClaim,
+    extract_claims,
+    is_claim_supported,
+    normalize_context,
 )
 
 logger = logging.getLogger(__name__)
 
+POLICY_REDACT = "redact"
+POLICY_FLAG = "flag"
+POLICY_ABSTAIN = "abstain"
 
-class KapiKarari(str, Enum):
-    GECTI = "gecti"                 # tum iddialar dayanakli
-    REDAKTE = "redakte"             # dayanaksiz iddialar cikarildi/isaretlendi
-    CEKIMSER = "cekimser"           # yeterli dayanak yok, cevap verilmedi
-    ISARETLE = "isaretle"           # yayinlandi ama insan incelemesi gerekli
+
+class GateDecision(str, Enum):
+    PASSED = "passed"          # every claim is supported
+    REDACTED = "redacted"      # unsupported claims were removed and noted
+    ABSTAINED = "abstained"    # not enough support; no concrete answer given
+    FLAGGED = "flagged"        # released, but human review is required
 
 
 @dataclass
-class KapiSonucu:
-    karar: KapiKarari
-    yanit: str
-    toplam_iddia: int = 0
-    dayanakli_iddia: int = 0
-    dayanaksiz_iddialar: list[str] = field(default_factory=list)
-    insan_incelemesi_gerekli: bool = False
-    aciklama: str = ""
+class GateResult:
+    decision: GateDecision
+    answer: str
+    total_claims: int = 0
+    supported_claims: int = 0
+    unsupported_claims: list[str] = field(default_factory=list)
+    human_review_required: bool = False
+    note: str = ""
 
     @property
-    def dayanaksiz_sayisi(self) -> int:
-        return len(self.dayanaksiz_iddialar)
+    def unsupported_count(self) -> int:
+        return len(self.unsupported_claims)
 
 
-CEKIMSER_METIN = (
-    "Bu soru için sunulan mevzuat parçalarında kesin bir dayanak "
-    "bulunamadığından somut bir süre/sayı/oran belirtilemiyor. "
-    "Aşağıdaki hususlar bağlamda desteklenmektedir:\n{destekli}\n\n"
-    "Belirtilmeyen hususlar için ilgili mevzuatın tam metnine veya iş "
-    "güvenliği uzmanına başvurulmalıdır."
-)
-
-REDAKTE_UYARISI = (
-    "\n\n[DOĞRULAMA NOTU] Aşağıdaki sayısal ifadeler sunulan mevzuat "
-    "parçalarında doğrulanamadığı için yanıttan çıkarılmıştır ve teyit "
-    "edilmelidir: {iddialar}"
-)
-
-YENIDEN_URETIM_TALIMATI = (
-    "Önceki yanıtında aşağıdaki sayısal ifadeler BAĞLAMDA DOĞRULANAMADI:\n"
-    "{iddialar}\n\n"
-    "Yanıtı yeniden yaz. Kurallar:\n"
-    "1. Bağlamda birebir geçmeyen hiçbir sayı, süre, oran, kanun numarası veya "
-    "madde numarası KULLANMA.\n"
-    "2. Bir sayıyı bağlamdan gösteremiyorsan o sayıyı hiç yazma; yerine "
-    "'bağlamda belirtilmemiştir' de.\n"
-    "3. Bağlamda desteklenen diğer bilgileri koru.\n"
-    "4. Kanun/yönetmelik numarasını yalnızca bağlamda geçiyorsa yaz."
-)
+def _texts() -> dict[str, str]:
+    return get_profile().lexicon("claim_gate")["texts"]
 
 
-def _iddia_cumlesini_ayikla(yanit: str, iddia_yuzeyi: str) -> str:
-    """Dayanaksiz iddianin gectigi cumleyi yanittan cikarir.
+def _remove_claim_sentences(answer: str, claim_surface: str) -> str:
+    """Remove the sentences that contain an unsupported claim.
 
-    Cumle bazli redaksiyon, sayiyi tek basina silmekten guvenlidir: "en az
-    __ saat" gibi anlamsiz bir bosluk birakmaz.
+    Sentence-level redaction is safer than deleting the number alone: it does
+    not leave a meaningless gap such as "at least __ hours".
     """
-    import re
-
-    cumleler = re.split(r"(?<=[.!?])\s+", yanit)
-    tutulan = [c for c in cumleler if iddia_yuzeyi.lower() not in c.lower()]
-    return " ".join(tutulan).strip()
+    sentences = re.split(r"(?<=[.!?])\s+", answer)
+    kept = [s for s in sentences if claim_surface.lower() not in s.lower()]
+    return " ".join(kept).strip()
 
 
-def dogrula_ve_karar_ver(
-    yanit: str,
-    baglam: list[str] | str | None,
+def verify_and_decide(
+    answer: str,
+    evidence_texts: list[str] | str | None,
     *,
-    max_dayanaksiz_oran: float | None = None,
-    politika: str | None = None,
-) -> KapiSonucu:
-    """Yaniti dogrular ve politikaya gore karar uretir.
+    max_unsupported_ratio: float | None = None,
+    policy: str | None = None,
+) -> GateResult:
+    """Verify the answer and decide according to the policy.
 
     Args:
-        max_dayanaksiz_oran: Bu oranin uzerinde dayanaksiz iddia varsa
-            cekimser kalinir (varsayilan: settings.gate_max_unsupported_ratio).
-        politika: "redakte" | "cekimser" | "isaretle"
-            (varsayilan: settings.gate_policy)
+        max_unsupported_ratio: Above this share of unsupported claims the gate
+            abstains (default: settings.gate_max_unsupported_ratio).
+        policy: "redact" | "abstain" | "flag" (default: settings.gate_policy).
     """
-    max_oran = (
-        max_dayanaksiz_oran
-        if max_dayanaksiz_oran is not None
+    max_ratio = (
+        max_unsupported_ratio
+        if max_unsupported_ratio is not None
         else settings.gate_max_unsupported_ratio
     )
-    politika = politika or settings.gate_policy
+    policy = policy or settings.gate_policy
+    texts = _texts()
 
-    baglam_norm = _baglam_metni(baglam)
-    iddialar = iddialari_cikar(yanit)
-    dayanaksiz: list[SayisalIddia] = [
-        it for it in iddialar if not iddia_destekli_mi(it, baglam_norm)
+    context_norm = normalize_context(evidence_texts)
+    claims = extract_claims(answer)
+    unsupported: list[NumericClaim] = [
+        c for c in claims if not is_claim_supported(c, context_norm)
     ]
 
-    if not dayanaksiz:
-        return KapiSonucu(
-            karar=KapiKarari.GECTI,
-            yanit=yanit,
-            toplam_iddia=len(iddialar),
-            dayanakli_iddia=len(iddialar),
-            aciklama="Tum sayisal iddialar baglamda dogrulandi.",
+    if not unsupported:
+        return GateResult(
+            decision=GateDecision.PASSED,
+            answer=answer,
+            total_claims=len(claims),
+            supported_claims=len(claims),
+            note="All numeric claims were verified in the context.",
         )
 
-    oran = len(dayanaksiz) / len(iddialar) if iddialar else 0.0
-    yuzeyler = [it.yuzey for it in dayanaksiz]
+    ratio = len(unsupported) / len(claims) if claims else 0.0
+    surfaces = [c.surface for c in unsupported]
 
-    # Dayanaksizlik esigi asildiysa cevap vermemek daha guvenli.
-    if oran > max_oran or politika == "cekimser":
-        destekli_ozet = "\n".join(
-            f"- {it.yuzey}" for it in iddialar if it not in dayanaksiz
-        ) or "- (bağlamda doğrulanmış sayısal ifade yok)"
-        return KapiSonucu(
-            karar=KapiKarari.CEKIMSER,
-            yanit=CEKIMSER_METIN.format(destekli=destekli_ozet),
-            toplam_iddia=len(iddialar),
-            dayanakli_iddia=len(iddialar) - len(dayanaksiz),
-            dayanaksiz_iddialar=yuzeyler,
-            insan_incelemesi_gerekli=True,
-            aciklama=(
-                f"Dayanaksiz iddia orani {oran:.2f} > esik {max_oran:.2f}; "
-                "cekimser kalindi."
+    # Above the unsupported-claim threshold it is safer not to answer.
+    if ratio > max_ratio or policy == POLICY_ABSTAIN:
+        supported_summary = "\n".join(
+            f"- {c.surface}" for c in claims if c not in unsupported
+        ) or texts["no_supported_claims"]
+        return GateResult(
+            decision=GateDecision.ABSTAINED,
+            answer=texts["abstain_message"].format(supported=supported_summary),
+            total_claims=len(claims),
+            supported_claims=len(claims) - len(unsupported),
+            unsupported_claims=surfaces,
+            human_review_required=True,
+            note=(
+                f"Unsupported claim ratio {ratio:.2f} > threshold {max_ratio:.2f}; "
+                "abstained."
             ),
         )
 
-    if politika == "isaretle":
-        return KapiSonucu(
-            karar=KapiKarari.ISARETLE,
-            yanit=yanit + REDAKTE_UYARISI.format(iddialar=", ".join(yuzeyler)),
-            toplam_iddia=len(iddialar),
-            dayanakli_iddia=len(iddialar) - len(dayanaksiz),
-            dayanaksiz_iddialar=yuzeyler,
-            insan_incelemesi_gerekli=True,
-            aciklama="Dayanaksiz iddialar isaretlendi, yanit korundu.",
+    if policy == POLICY_FLAG:
+        return GateResult(
+            decision=GateDecision.FLAGGED,
+            answer=answer + texts["redaction_note"].format(claims=", ".join(surfaces)),
+            total_claims=len(claims),
+            supported_claims=len(claims) - len(unsupported),
+            unsupported_claims=surfaces,
+            human_review_required=True,
+            note="Unsupported claims were flagged; the answer was kept.",
         )
 
-    # politika == "redakte": dayanaksiz iddianin gectigi cumleleri cikar
-    redakte = yanit
-    for yuzey in yuzeyler:
-        redakte = _iddia_cumlesini_ayikla(redakte, yuzey)
-    if not redakte.strip():
-        redakte = CEKIMSER_METIN.format(
-            destekli="- (bağlamda doğrulanmış sayısal ifade yok)"
+    # policy == "redact": remove the sentences that contain unsupported claims
+    redacted = answer
+    for surface in surfaces:
+        redacted = _remove_claim_sentences(redacted, surface)
+    if not redacted.strip():
+        redacted = texts["abstain_message"].format(
+            supported=texts["no_supported_claims"]
         )
     else:
-        redakte += REDAKTE_UYARISI.format(iddialar=", ".join(yuzeyler))
+        redacted += texts["redaction_note"].format(claims=", ".join(surfaces))
 
-    return KapiSonucu(
-        karar=KapiKarari.REDAKTE,
-        yanit=redakte,
-        toplam_iddia=len(iddialar),
-        dayanakli_iddia=len(iddialar) - len(dayanaksiz),
-        dayanaksiz_iddialar=yuzeyler,
-        insan_incelemesi_gerekli=True,
-        aciklama="Dayanaksiz iddiayi iceren cumleler cikarildi.",
+    return GateResult(
+        decision=GateDecision.REDACTED,
+        answer=redacted,
+        total_claims=len(claims),
+        supported_claims=len(claims) - len(unsupported),
+        unsupported_claims=surfaces,
+        human_review_required=True,
+        note="Sentences containing unsupported claims were removed.",
     )
 
 
-def yeniden_uretim_talimati(dayanaksiz_iddialar: list[str]) -> str:
-    """Modele verilecek yapili duzeltme talimati."""
-    return YENIDEN_URETIM_TALIMATI.format(
-        iddialar="\n".join(f"- {x}" for x in dayanaksiz_iddialar)
+def regeneration_instruction(unsupported_claims: list[str]) -> str:
+    """Structured correction instruction for the model."""
+    return _texts()["regeneration_instruction"].format(
+        claims="\n".join(f"- {x}" for x in unsupported_claims)
     )

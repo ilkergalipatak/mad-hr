@@ -1,0 +1,10 @@
+{
+  "_doc": "Clause-based chunker (src/ingestion/clause_chunker.py). article_heading_pattern is compiled with IGNORECASE|MULTILINE; group 1 = optional transitional-article marker, group 2 = article number. Labels are format strings with {number}. section_heading_keywords are matched against the upper-cased line. The *_example keys are sample headings that the pattern must match (used by tests).",
+  "article_heading_pattern": "^[ \\t]*(TRANSITIONAL)?[ \\t]*(?:ARTICLE|ART\\.)[ \\t]*[-–—]?[ \\t]*(\\d+)\\b",
+  "article_label": "Article {number}",
+  "transitional_article_label": "Transitional Article {number}",
+  "section_heading_keywords": ["CHAPTER", "PART", "SECTION"],
+  "article_heading_example": "Article {number} -",
+  "transitional_article_heading_example": "TRANSITIONAL ARTICLE {number} -",
+  "section_heading_example": "CHAPTER ONE"
+}

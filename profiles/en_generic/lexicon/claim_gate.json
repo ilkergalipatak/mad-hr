@@ -1,0 +1,8 @@
+{
+  "texts": {
+    "abstain_message": "The legislation excerpts provided for this question give no definite basis, so no concrete duration/number/rate can be stated. The following points are supported by the context:\n{supported}\n\nFor points not covered, consult the full text of the relevant legislation or a qualified occupational safety professional.",
+    "redaction_note": "\n\n[VERIFICATION NOTE] The following numeric statements could not be verified in the legislation excerpts provided, were removed from the answer and should be confirmed: {claims}",
+    "regeneration_instruction": "In your previous answer the following numeric statements COULD NOT BE VERIFIED IN THE CONTEXT:\n{claims}\n\nRewrite the answer. Rules:\n1. Do NOT USE any number, duration, rate, statute number or article number that does not appear verbatim in the context.\n2. If you cannot show a number from the context, do not write it at all; say 'not specified in the context' instead.\n3. Keep the other information supported by the context.\n4. Write a statute/regulation number only if it appears in the context.",
+    "no_supported_claims": "- (no numeric statement verified in the context)"
+  }
+}

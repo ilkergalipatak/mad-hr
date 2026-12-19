@@ -1,4 +1,4 @@
-"""MAD-HR RAG genelinde kullanilan pydantic veri semalari."""
+"""Pydantic data models shared across the MAD-HR pipeline."""
 from __future__ import annotations
 
 from enum import Enum
@@ -6,49 +6,42 @@ from enum import Enum
 from pydantic import BaseModel, Field
 
 
-class NormSinifi(str, Enum):
-    """Normun genel cerceve mi yoksa ozel/yerel hukum mu oldugu."""
+class NormClass(str, Enum):
+    """Whether a document belongs to the general framework or to a special provision."""
 
-    GENEL = "genel"
-    OZEL = "ozel"
-
-
-# Turk normlar hiyerarsisi: kucuk sayi = ust norm (daha guclu).
-HIYERARSI = {
-    "kanun": 1,
-    "yonetmelik": 2,
-    "teblig": 3,
-    "ozel_esas": 4,
-}
+    GENERAL = "general"
+    SPECIAL = "special"
 
 
 class ChunkMetadata(BaseModel):
-    kaynak_dosya: str
-    madde_no: str | None = None
-    baslik: str | None = None
-    norm_sinifi: NormSinifi
-    hiyerarsi_seviyesi: int = Field(ge=1, le=4)
+    source_file: str
+    article_no: str | None = None
+    title: str | None = None
+    norm_class: NormClass
+    # Position in the hierarchy of norms: smaller number = higher-ranking norm.
+    # The levels and their keywords are defined by the active profile.
+    hierarchy_level: int = Field(ge=1)
     chunk_index: int = 0
 
     def to_chroma(self) -> dict:
-        """ChromaDB yalnizca str/int/float/bool kabul eder."""
+        """ChromaDB metadata accepts only str/int/float/bool values."""
         return {
-            "kaynak_dosya": self.kaynak_dosya,
-            "madde_no": self.madde_no or "",
-            "baslik": self.baslik or "",
-            "norm_sinifi": self.norm_sinifi.value,
-            "hiyerarsi_seviyesi": self.hiyerarsi_seviyesi,
+            "source_file": self.source_file,
+            "article_no": self.article_no or "",
+            "title": self.title or "",
+            "norm_class": self.norm_class.value,
+            "hierarchy_level": self.hierarchy_level,
             "chunk_index": self.chunk_index,
         }
 
     @classmethod
     def from_chroma(cls, data: dict) -> "ChunkMetadata":
         return cls(
-            kaynak_dosya=data["kaynak_dosya"],
-            madde_no=data.get("madde_no") or None,
-            baslik=data.get("baslik") or None,
-            norm_sinifi=NormSinifi(data["norm_sinifi"]),
-            hiyerarsi_seviyesi=int(data["hiyerarsi_seviyesi"]),
+            source_file=data["source_file"],
+            article_no=data.get("article_no") or None,
+            title=data.get("title") or None,
+            norm_class=NormClass(data["norm_class"]),
+            hierarchy_level=int(data["hierarchy_level"]),
             chunk_index=int(data.get("chunk_index", 0)),
         )
 
@@ -63,135 +56,93 @@ class RetrievedChunk(BaseModel):
     chunk: Chunk
     score: float
 
-    def kisa_referans(self) -> str:
+    def short_ref(self) -> str:
         m = self.chunk.metadata
-        madde = f" {m.madde_no}" if m.madde_no else ""
-        return f"[{m.kaynak_dosya}{madde}]"
+        article = f" {m.article_no}" if m.article_no else ""
+        return f"[{m.source_file}{article}]"
 
 
 class Citation(BaseModel):
-    kaynak_dosya: str = ""
-    madde_no: str | None = None
-    alinti: str = ""
+    source_file: str = ""
+    article_no: str | None = None
+    quote: str = ""
 
     @classmethod
     def parse(cls, data: object) -> "Citation | None":
-        """LLM ciktisindaki bir citation nesnesini hosgorulu sekilde ayristirir."""
+        """Leniently parse a citation object from LLM output."""
         if not isinstance(data, dict):
             return None
         return cls(
-            kaynak_dosya=str(data.get("kaynak_dosya", "")),
-            madde_no=(str(data["madde_no"]) if data.get("madde_no") else None),
-            alinti=str(data.get("alinti", "")),
+            source_file=str(data.get("source_file", "")),
+            article_no=(str(data["article_no"]) if data.get("article_no") else None),
+            quote=str(data.get("quote", "")),
         )
 
 
 class AgentResponse(BaseModel):
-    ajan: str  # "savunucu" | "karsit"
-    taslak_yanit: str
+    agent: str  # "advocate" | "opponent"
+    draft_answer: str
     citations: list[Citation] = Field(default_factory=list)
-    celisen_bilgi: list[str] = Field(default_factory=list)
+    # Every concrete claim (number, duration, condition) stated in the draft.
+    # The judge uses this list for conflict detection.
+    claims: list[str] = Field(default_factory=list)
     retrieved: list[RetrievedChunk] = Field(default_factory=list)
     latency_s: float = 0.0
 
 
 class RouterOutput(BaseModel):
-    genel_sorgu: str
-    ozel_sorgu: str
-    # Sorunun genel mevzuat ile ozel esaslar arasinda bir catisma icerme
-    # olasiligi (0-1). Router zaten calisan bir LLM cagrisi oldugu icin bu alan
-    # EK MALIYET GETIRMEZ ve kosullu baglam butcesini surer:
-    #
-    # Olculmus gerekce: cift-koleksiyon garantisi (min_per_collection>=3)
-    # celiskili sorularda precision kaybi YARATMIYOR (0.2411 vs naive@10
-    # 0.2454, p=0.46) ama celiskisiz sorularda -0.087 kayba yol aciyor
-    # (p=8e-61) — cunku cevabin tek koleksiyonda oldugu durumda diger
-    # koleksiyona ayrilan yerler yapisal olarak gurultu. Dusuk olasilikta
-    # garantiyi kaldirmak bu kaybi hedefler.
-    #
-    # None gelirse (eski kayitlar / parse hatasi) sistem guvenli tarafta kalir
-    # ve garanti korunur.
-    celiski_olasiligi: float | None = Field(default=None, ge=0.0, le=1.0)
+    general_query: str
+    special_query: str
+    # Probability (0-1) that the question involves a conflict between the
+    # general and the special collection. It comes from the router call at no
+    # extra cost and drives the conditional context budget and the judge gate.
+    # None (parse failure) keeps the system on the safe side.
+    conflict_probability: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
-class DogrulamaKaydi(BaseModel):
-    """Kritik sistem denetim izi: yanit yayinlanmadan once ne dogrulandi.
+class VerificationRecord(BaseModel):
+    """Audit trail of what was verified before the answer was released."""
 
-    Kritik alanlarda ciktinin kendisi kadar ciktinin NASIL dogrulandigi da
-    raporlanabilir olmalidir. Bu kayit her yanitla birlikte saklanir ve
-    degerlendirmede kapsam-risk egrisini uretir.
-    """
-
-    kapi_karari: str = "gecti"          # gecti | redakte | cekimser | isaretle
-    toplam_sayisal_iddia: int = 0
-    dayanakli_iddia: int = 0
-    dayanaksiz_iddialar: list[str] = Field(default_factory=list)
-    yeniden_uretim_denendi: bool = False
-    insan_incelemesi_gerekli: bool = False
-    aciklama: str = ""
+    gate_decision: str = "passed"  # passed | redacted | abstained | flagged
+    total_numeric_claims: int = 0
+    supported_claims: int = 0
+    unsupported_claims: list[str] = Field(default_factory=list)
+    regeneration_attempted: bool = False
+    human_review_required: bool = False
+    note: str = ""
 
     @property
-    def dayanaksiz_sayisi(self) -> int:
-        return len(self.dayanaksiz_iddialar)
+    def unsupported_count(self) -> int:
+        return len(self.unsupported_claims)
 
 
 class JudgeVerdict(BaseModel):
-    nihai_yanit: str
-    celiski_tespit_edildi: bool = False
-    gecersiz_kilinan: str | None = None
-    yururlukteki_hukum: str | None = None
-    gerekce: str | None = None
-    tum_citations: list[Citation] = Field(default_factory=list)
-    # Hiyerarsi kesin sonuc vermedigi icin daha koruyucu yukumluluk secildi mi
-    koruyucu_yorum_uygulandi: bool = False
-    dogrulama: DogrulamaKaydi | None = None
-    # Celiski tespitinin HAM sinyalleri: llm_ham_tespit, llm_guven, llm_kabul,
-    # yapili_tespit, kanit_alintisi_sayisi, esik. Ilk tam kosumda esik kor
-    # kalibre edilmisti (recall 0.012); bu alan olmadan esigi veriden ayarlamak
-    # imkansiz.
-    tespit_izi: dict = Field(default_factory=dict)
+    final_answer: str
+    conflict_detected: bool = False
+    overridden_provision: str | None = None
+    applicable_provision: str | None = None
+    justification: str | None = None
+    all_citations: list[Citation] = Field(default_factory=list)
+    # Whether the more protective obligation was chosen because the hierarchy
+    # of norms was inconclusive.
+    protective_interpretation_applied: bool = False
+    verification: VerificationRecord | None = None
+    # Raw signals behind the conflict decision (LLM detection, confidence,
+    # structured channel, gate probability, threshold) for later calibration.
+    detection_trace: dict = Field(default_factory=dict)
 
 
 class PipelineResult(BaseModel):
-    soru: str
+    question: str
     router: RouterOutput
-    savunucu: AgentResponse
-    karsit: AgentResponse
+    advocate: AgentResponse
+    opponent: AgentResponse
     verdict: JudgeVerdict
-    toplam_latency_s: float = 0.0
-    # Kosullu butce kapisi bu soruda kotayi uyguladi mi (None = kapi devre disi
-    # veya router olasilik uretemedi). Benchmark'a yazilir; boylece kapi
-    # dogrulugu 2.001 sorunun tamaminda geriye donuk olculebilir.
-    kota_uygulandi: bool | None = None
+    total_latency_s: float = 0.0
+    # Whether the conditional budget applied the per-collection quota
+    # (None = gate disabled or no probability from the router).
+    quota_applied: bool | None = None
 
     @property
-    def cevap(self) -> str:
-        return self.verdict.nihai_yanit
-
-
-class BenchmarkAnswer(BaseModel):
-    """Uc mimarinin de uretebildigi ortak benchmark cikti formati."""
-
-    mimari: str  # "mad-hr" | "naive" | "crag"
-    soru: str
-    cevap: str
-    baglam: list[str] = Field(default_factory=list)  # getirilen context metinleri (Ragas icin)
-    latency_s: float = 0.0
-    celiski_tespit_edildi: bool | None = None
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    baglam_kaynaklari: list[str] = Field(default_factory=list)
-    # Kritik sistem denetim izi. Baseline'larda None kalir; bu asimetri
-    # kasitlidir ve degerlendirmede boyle raporlanir: guvenlik kapisi
-    # onerilen mimarinin bir bileseni, baseline'larda karsiligi yok.
-    # Kapsam-risk karsilastirmasi icin `evaluation/safety_eval.py` tum
-    # mimarilere AYNI deterministik denetimi ayrica uygular.
-    dogrulama: "DogrulamaKaydi | None" = None
-    koruyucu_yorum_uygulandi: bool = False
-    # Router'in urettigi celiski olasiligi ve kapinin karari. Yalnizca mad-hr
-    # icin dolar. Bunlar kaydedilmezse kapi dogrulugu kosum sonrasi
-    # OLCULEMEZ — hakemin "tahmin ediciniz ne kadar dogru" sorusu cevapsiz
-    # kalir. Ek maliyeti yok: degerler zaten pipeline icinde uretiliyor.
-    celiski_olasiligi: float | None = None
-    kota_uygulandi: bool | None = None
-    tespit_izi: dict = Field(default_factory=dict)
+    def answer(self) -> str:
+        return self.verdict.final_answer

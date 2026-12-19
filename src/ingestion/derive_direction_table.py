@@ -1,261 +1,272 @@
-"""Konu -> koruyuculuk yonu tablosunu KORPUSTAN turetir (LLM'siz).
+"""Derive the topic -> protective direction table FROM THE CORPUS (no LLM).
 
-NEDEN
------
-Koruyuculuk-yonlu cozumleme, "bu konuda buyuk deger mi daha koruyucu, kucuk mu"
-bilgisine dayanir (egitim suresi: buyuk; gurultu siniri: kucuk). Bu tablo elle
-yazildiginda "yazarin kanaati" olur ve uzman dogrulamasi olmadan savunulamaz.
+Why
+---
+Protective-direction resolution needs to know, per topic, whether a larger or
+a smaller value is more protective (training duration: larger; noise limit:
+smaller). A hand-written table is only the author's opinion and cannot be
+defended without expert validation.
 
-Cozum: yonu korpusun KENDISINDEN turet. Mevzuat metni bir yukumlulugu
-tanimlarken nitelik belirteci kullanir:
+Instead the direction is derived from the corpus itself. When legislation
+defines an obligation it uses qualifier markers:
 
-    "egitim en az 8 saat"        -> asgari esik  -> buyuk deger daha koruyucu
-    "gurultu en fazla 85 dB"     -> ust sinir    -> kucuk deger daha koruyucu
-    "kontrol yilda bir yapilir"  -> periyot      -> kucuk aralik daha koruyucu
+    "training of at least 8 hours"     -> lower bound -> larger is protective
+    "noise of at most 85 dB"           -> upper bound -> smaller is protective
+    "inspection once a year"           -> period      -> shorter is protective
 
-Her konu icin korpusta bu belirtecleri sayar, yonu veriden cikarir ve elle
-yazilmis tabloyla uyumunu raporlar. Boylece tablo hem denetlenebilir hem de
-tekrarlanabilir olur.
+For each (topic, unit) pair the markers are counted in the corpus, the
+direction is inferred from the data, and agreement with the hand-written
+reference table (lexicon namespace "direction") is reported. The table is
+therefore auditable and reproducible.
 
-Karar kurali (muhafazakar):
-  * en az MIN_KANIT gozlem gerekir
-  * baskin belirtec digerinin en az ORAN_ESIGI katı olmali
-  * aksi halde BELIRSIZ -> calisma zamaninda eskalasyon
+Decision rule (conservative):
+  * at least MIN_EVIDENCE observations are required
+  * the dominant marker must be at least RATIO_THRESHOLD times the other
+  * otherwise UNDETERMINED -> escalation at runtime
 
-Cikti:
-  data/processed/direction_table_derived.csv   (insan icin rapor)
-  data/processed/direction_table.json   (calisma zamaninda yuklenir)
+Output:
+  data/processed/direction_table_derived.csv   (report for humans)
+  data/processed/direction_table.json          (loaded at runtime; overrides
+                                                profiles/<profile>/direction_table.json)
 
-Kullanim:
+Usage:
     python -m src.ingestion.derive_direction_table
-    python -m src.ingestion.derive_direction_table --min-kanit 8
+    python -m src.ingestion.derive_direction_table --min-evidence 8
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import logging
-import re
-
-import pandas as pd
 
 from config.settings import settings
+from src.profile import get_profile
 from src.utils import setup_console
 from src.verification.normative_claims import (
-    BELIRSIZ,
-    EN_AZ,
-    EN_FAZLA,
-    KONU_KALIPLARI,
-    KONU_YONU,
-    MIKTAR,
-    PERIYOT,
-    PERIYOT_KALIP,
-    SINIR,
+    AMOUNT,
+    LIMIT,
+    PERIOD,
+    QUAL_MAX,
+    QUAL_MIN,
+    QUAL_PERIOD,
+    UNDETERMINED,
+    normative_lexicon,
 )
-from src.verification.normative_claims import SURE_BIRIMLERI
-from src.verification.numeric_grounding import BIRIMLER, _normalize
+from src.verification.numeric_grounding import (
+    duration_units,
+    normalize_text,
+    quantity_regex,
+    unit_table,
+)
 
-setup_console()
-logging.basicConfig(level=logging.WARNING, format="%(levelname)s | %(message)s")
 logger = logging.getLogger(__name__)
 
-MIN_KANIT = 5
-ORAN_ESIGI = 2.0
-PENCERE = 90
-
-_BIRIM_ALT = "|".join(sorted((re.escape(k) for k in BIRIMLER), key=len, reverse=True))
-_SAYI_BIRIM = re.compile(
-    rf"(?<![\w.,])\d{{1,3}}(?:[.\s]\d{{3}})*(?:[.,]\d+)?\s*({_BIRIM_ALT})[a-z]{{0,7}}(?![a-z])",
-    re.IGNORECASE,
-)
+MIN_EVIDENCE = 5
+RATIO_THRESHOLD = 2.0
+WINDOW = 90
 
 
-def _korpus_metinleri() -> list[str]:
-    """Chroma'daki TUM parcalari okur (yalnizca getirilenlerle sinirli degil)."""
+def _corpus_texts() -> list[str]:
+    """Read ALL chunks stored in Chroma (not only retrieved ones)."""
     import chromadb
 
     client = chromadb.PersistentClient(path=str(settings.chroma_path))
-    metinler: list[str] = []
-    for koleksiyon in (settings.collection_genel, settings.collection_ozel):
+    texts: list[str] = []
+    for name in (settings.collection_general, settings.collection_special):
         try:
-            col = client.get_collection(koleksiyon)
+            col = client.get_collection(name)
             res = col.get(include=["documents"])
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Koleksiyon okunamadi (%s): %s", koleksiyon, exc)
+            logger.warning("Could not read collection (%s): %s", name, exc)
             continue
-        metinler.extend(d for d in (res.get("documents") or []) if d)
-    return metinler
+        texts.extend(d for d in (res.get("documents") or []) if d)
+    return texts
 
 
-def _sayac_konu_birim(
-    metin_norm: str, sayaclar: dict[tuple[str, str], dict[str, int]]
+def count_markers(
+    text_norm: str,
+    counts: dict[tuple[str, str], dict[str, int]],
+    window: int = WINDOW,
 ) -> None:
-    """(konu, birim) ikilisi basina nitelik belirteci sayilarini biriktirir.
+    """Accumulate qualifier-marker counts per (topic, unit) pair.
 
-    GRANULERLIK NEDEN (konu, birim)?
-    Ilk turetim konu duzeyinde yapildi ve tutarsiz sonuc verdi: "egitim" konusu
-    hem egitim SURESI (saat -> buyuk deger daha koruyucu) hem yenileme PERIYODU
-    (yil -> kucuk aralik daha koruyucu) tasiyor. Ikisi ayni sayacta toplanınca
-    yon bozuluyordu (egitim -> periyot, 51 vs 36). Ayni sekilde "gurultu" hem
-    maruziyet siniri (dB) hem olcum sikligi (yil) iceriyor.
-
-    Yon, yukumlulugun BOYUTUNA baglidir; boyut ise (konu, birim) ikilisiyle
-    belirlenir. Bu, korpus verisinin ortaya cikardigi bir tasarim duzeltmesidir.
+    Why (topic, unit) granularity? At topic level the derivation was
+    inconsistent: "training" carries both a training DURATION (hours ->
+    larger is protective) and a renewal PERIOD (years -> shorter is
+    protective); likewise "noise" carries an exposure limit (dB) and a
+    measurement frequency (years). The direction depends on the DIMENSION of
+    the obligation, and the dimension is given by the (topic, unit) pair.
     """
-    for m in _SAYI_BIRIM.finditer(metin_norm):
-        birim = BIRIMLER.get(m.group(1).lower())
-        if not birim:
+    lex = normative_lexicon()
+    units = unit_table()
+    durations = duration_units()
+    for m in quantity_regex().finditer(text_norm):
+        unit = units.get(m.group(2).lower())
+        if not unit:
             continue
 
-        # Konu tespiti GENIS pencerede (konu, paragrafin ne hakkinda oldugudur).
-        konu_pencere = metin_norm[
-            max(0, m.start() - PENCERE) : min(len(metin_norm), m.end() + PENCERE)
+        # Topic in a WIDE window (what the paragraph is about).
+        topic_window = text_norm[
+            max(0, m.start() - window) : min(len(text_norm), m.end() + window)
         ]
-        # Nitelik tespiti DAR pencerede — normative_claims._nitelik_bul ile ayni
-        # kural. Genis pencere, "yilda bir olcum" ifadesinin "85 dB" iddiasina
-        # yapismasina yol aciyor ve yon turetimini bozuyordu.
-        on = metin_norm[max(0, m.start() - 35) : m.start()]
-        hemen_sonra = metin_norm[m.end() : m.end() + 20]
-        sonra_genis = metin_norm[m.end() : m.end() + 40]
+        # Qualifier in a NARROW window, same rule as
+        # normative_claims.detect_local_qualifier: a wide window lets
+        # "measured once a year" attach to an "85 dB" claim.
+        before = text_norm[max(0, m.start() - 35) : m.start()]
+        right_after = text_norm[m.end() : m.end() + 20]
+        after_wide = text_norm[m.end() : m.end() + 40]
 
-        if birim in SURE_BIRIMLERI and any(k in hemen_sonra for k in PERIYOT_KALIP):
-            nitelik = "periyot"
-        elif any(k in on for k in EN_AZ):
-            nitelik = "en_az"
-        elif any(k in on for k in EN_FAZLA) or any(k in sonra_genis for k in EN_FAZLA):
-            nitelik = "en_fazla"
+        if unit in durations and any(k in right_after for k in lex.period_markers):
+            qualifier = QUAL_PERIOD
+        elif any(k in before for k in lex.min_qualifiers):
+            qualifier = QUAL_MIN
+        elif any(k in before for k in lex.max_qualifiers) or any(
+            k in after_wide for k in lex.max_qualifiers
+        ):
+            qualifier = QUAL_MAX
         else:
-            continue  # niteliksiz iddia yon bilgisi tasimaz
+            continue  # a claim without a qualifier carries no direction
 
-        for konu, kaliplar in KONU_KALIPLARI.items():
-            if not any(k in konu_pencere for k in kaliplar):
+        for topic, patterns in lex.topics.items():
+            if not any(p in topic_window for p in patterns):
                 continue
-            hedef = sayaclar.setdefault(
-                (konu, birim), {"en_az": 0, "en_fazla": 0, "periyot": 0}
+            target = counts.setdefault(
+                (topic, unit), {QUAL_MIN: 0, QUAL_MAX: 0, QUAL_PERIOD: 0}
             )
-            hedef[nitelik] += 1
+            target[qualifier] += 1
 
 
-def _yon_turet(sayac: dict[str, int]) -> tuple[str, str]:
-    """Sayimlardan yon cikarir. Returns (yon, gerekce)."""
-    en_az, en_fazla, periyot = sayac["en_az"], sayac["en_fazla"], sayac["periyot"]
-    toplam = en_az + en_fazla + periyot
-    if toplam < MIN_KANIT:
-        return BELIRSIZ, f"yetersiz kanit (n={toplam} < {MIN_KANIT})"
+def infer_direction(
+    count: dict[str, int],
+    min_evidence: int = MIN_EVIDENCE,
+    ratio_threshold: float = RATIO_THRESHOLD,
+) -> tuple[str, str]:
+    """Infer the direction from marker counts. Returns (direction, reason)."""
+    n_min, n_max, n_period = count[QUAL_MIN], count[QUAL_MAX], count[QUAL_PERIOD]
+    total = n_min + n_max + n_period
+    if total < min_evidence:
+        return UNDETERMINED, f"insufficient evidence (n={total} < {min_evidence})"
 
-    # Periyot, digerlerinin toplamini asiyorsa periyot boyutudur.
-    if periyot >= max(1, en_az + en_fazla) and periyot >= MIN_KANIT:
-        return PERIYOT, f"periyot baskin ({periyot} vs {en_az + en_fazla})"
+    # If period markers outnumber the others combined, the dimension is a period.
+    if n_period >= max(1, n_min + n_max) and n_period >= min_evidence:
+        return PERIOD, f"period dominant ({n_period} vs {n_min + n_max})"
 
-    if en_az >= ORAN_ESIGI * max(en_fazla, 1) and en_az >= MIN_KANIT:
-        return MIKTAR, f"asgari esik baskin (en_az={en_az}, en_fazla={en_fazla})"
-    if en_fazla >= ORAN_ESIGI * max(en_az, 1) and en_fazla >= MIN_KANIT:
-        return SINIR, f"ust sinir baskin (en_fazla={en_fazla}, en_az={en_az})"
-    return BELIRSIZ, (
-        f"baskin yon yok (en_az={en_az}, en_fazla={en_fazla}, periyot={periyot})"
+    if n_min >= ratio_threshold * max(n_max, 1) and n_min >= min_evidence:
+        return AMOUNT, f"lower bound dominant (min={n_min}, max={n_max})"
+    if n_max >= ratio_threshold * max(n_min, 1) and n_max >= min_evidence:
+        return LIMIT, f"upper bound dominant (max={n_max}, min={n_min})"
+    return UNDETERMINED, (
+        f"no dominant direction (min={n_min}, max={n_max}, period={n_period})"
     )
 
 
-def run(min_kanit: int = MIN_KANIT) -> None:
-    global MIN_KANIT
-    MIN_KANIT = min_kanit
+def run(min_evidence: int = MIN_EVIDENCE) -> None:
+    print("\nReading corpus...")
+    texts = _corpus_texts()
+    if not texts:
+        raise SystemExit("Could not read the corpus; check the Chroma path.")
+    print(f"  {len(texts)} chunks")
 
-    print("\nKorpus okunuyor...")
-    metinler = _korpus_metinleri()
-    if not metinler:
-        raise SystemExit("Korpus okunamadi; chroma yolunu kontrol edin.")
-    print(f"  {len(metinler)} parca")
+    counts: dict[tuple[str, str], dict[str, int]] = {}
+    for text in texts:
+        count_markers(normalize_text(text), counts)
 
-    sayaclar: dict[tuple[str, str], dict[str, int]] = {}
-    for metin in metinler:
-        _sayac_konu_birim(_normalize(metin), sayaclar)
-
-    satirlar = []
-    turetilmis: dict[str, str] = {}
-    for (konu, birim), toplam in sayaclar.items():
-        yon, gerekce = _yon_turet(toplam)
-        elle = KONU_YONU.get(konu, BELIRSIZ)
-        turetilmis[f"{konu}|{birim}"] = yon
-        satirlar.append({
-            "konu": konu,
-            "birim": birim,
-            "en_az": toplam["en_az"],
-            "en_fazla": toplam["en_fazla"],
-            "periyot": toplam["periyot"],
-            "n": sum(toplam.values()),
-            "turetilen_yon": yon,
-            "elle_konu_yonu": elle,
-            "uyum": (
-                "-" if yon == BELIRSIZ or elle == BELIRSIZ
-                else ("EVET" if yon == elle else "HAYIR")
+    reference = get_profile().lexicon("direction").get("reference_directions", {})
+    rows = []
+    derived: dict[str, str] = {}
+    for (topic, unit), count in counts.items():
+        direction, reason = infer_direction(count, min_evidence)
+        manual = reference.get(topic, UNDETERMINED)
+        derived[f"{topic}|{unit}"] = direction
+        rows.append({
+            "topic": topic,
+            "unit": unit,
+            "min": count[QUAL_MIN],
+            "max": count[QUAL_MAX],
+            "period": count[QUAL_PERIOD],
+            "n": sum(count.values()),
+            "derived_direction": direction,
+            "reference_direction": manual,
+            "agreement": (
+                "-" if UNDETERMINED in (direction, manual)
+                else ("YES" if direction == manual else "NO")
             ),
-            "gerekce": gerekce,
+            "reason": reason,
         })
+    rows.sort(key=lambda r: r["n"], reverse=True)
 
-    df = pd.DataFrame(satirlar).sort_values(["n"], ascending=False)
+    settings.processed_dir.mkdir(parents=True, exist_ok=True)
     out = settings.processed_dir / "direction_table_derived.csv"
-    df.to_csv(out, index=False, encoding="utf-8-sig")
+    columns = list(rows[0].keys()) if rows else ["topic", "unit"]
+    with out.open("w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(rows)
 
     print(f"\n{'=' * 108}")
-    print("  KONU -> KORUYUCULUK YONU: KORPUSTAN TURETIM")
+    print("  TOPIC -> PROTECTIVE DIRECTION: DERIVED FROM THE CORPUS")
     print(f"{'=' * 108}")
-    print(df.to_string(index=False))
-
-    karsilastirilabilir = df[df["uyum"].isin(["EVET", "HAYIR"])]
-    if not karsilastirilabilir.empty:
-        uyum_orani = (karsilastirilabilir["uyum"] == "EVET").mean()
+    for r in rows:
         print(
-            f"\n  Karsilastirilabilir konu: {len(karsilastirilabilir)}/{len(df)} | "
-            f"uyum orani: {uyum_orani:.2%}"
+            f"  {r['topic'] + '|' + r['unit']:<32} n={r['n']:<4} "
+            f"min={r['min']:<3} max={r['max']:<3} period={r['period']:<3} "
+            f"derived={r['derived_direction']:<12} reference={r['reference_direction']:<12} "
+            f"{r['agreement']}"
         )
-        celisenler = karsilastirilabilir[karsilastirilabilir["uyum"] == "HAYIR"]
-        if not celisenler.empty:
-            print("\n  UYUMSUZ (konu, birim) IKILILERI:")
-            for _, r in celisenler.iterrows():
+
+    comparable = [r for r in rows if r["agreement"] in ("YES", "NO")]
+    if comparable:
+        rate = sum(r["agreement"] == "YES" for r in comparable) / len(comparable)
+        print(f"\n  Comparable pairs: {len(comparable)}/{len(rows)} | agreement: {rate:.2%}")
+        disagreeing = [r for r in comparable if r["agreement"] == "NO"]
+        if disagreeing:
+            print("\n  DISAGREEING (topic, unit) PAIRS:")
+            for r in disagreeing:
                 print(
-                    f"    {r['konu']}|{r['birim']:<8} turetilen={r['turetilen_yon']:<8} "
-                    f"elle_konu={r['elle_konu_yonu']:<8} n={r['n']:<4} ({r['gerekce']})"
+                    f"    {r['topic']}|{r['unit']:<8} derived={r['derived_direction']:<12} "
+                    f"reference={r['reference_direction']:<12} n={r['n']:<4} ({r['reason']})"
                 )
             print(
-                "\n  NOT: 'elle_konu_yonu' KONU duzeyinde tanimliydi; turetim ise\n"
-                "  (konu, birim) duzeyinde. Uyumsuzluklarin bir kismi bu granulerlik\n"
-                "  farkindan kaynaklanir ve beklenen bir sonuctur (ornek: egitim|saat\n"
-                "  miktar, egitim|yil periyot — konu duzeyinde ikisi ayni olamaz)."
+                "\n  NOTE: the reference table is defined per TOPIC while the derivation\n"
+                "  works per (topic, unit). Some disagreement is expected from this\n"
+                "  difference in granularity (e.g. training|hour = amount but\n"
+                "  training|year = period)."
             )
-    belirsiz = df[df["turetilen_yon"] == BELIRSIZ]
+    undetermined = [r for r in rows if r["derived_direction"] == UNDETERMINED]
     print(
-        f"\n  Korpustan yon turetilemeyen konu: {len(belirsiz)}/{len(df)} "
-        f"-> bu konularda calisma zamaninda ESKALASYON"
+        f"\n  Pairs without a derivable direction: {len(undetermined)}/{len(rows)} "
+        "-> ESCALATION at runtime"
     )
 
-    # Calisma zamaninda yuklenecek tablo
-    hedef = settings.processed_dir / "direction_table.json"
-    hedef.parent.mkdir(parents=True, exist_ok=True)
-    with hedef.open("w", encoding="utf-8") as fh:
+    target = settings.processed_dir / "direction_table.json"
+    with target.open("w", encoding="utf-8") as fh:
         json.dump(
             {
-                "min_kanit": MIN_KANIT,
-                "oran_esigi": ORAN_ESIGI,
-                "pencere": PENCERE,
-                "yonler": turetilmis,
-                "sayimlar": {
-                    r["konu"]: {
-                        "en_az": r["en_az"],
-                        "en_fazla": r["en_fazla"],
-                        "periyot": r["periyot"],
+                "min_evidence": min_evidence,
+                "ratio_threshold": RATIO_THRESHOLD,
+                "window": WINDOW,
+                "directions": derived,
+                "counts": {
+                    f"{r['topic']}|{r['unit']}": {
+                        QUAL_MIN: r["min"],
+                        QUAL_MAX: r["max"],
+                        QUAL_PERIOD: r["period"],
                     }
-                    for r in satirlar
+                    for r in rows
                 },
             },
             fh,
             ensure_ascii=False,
             indent=2,
         )
-    print(f"\n  Rapor: {out}\n  Calisma zamani tablosu: {hedef}\n")
+    print(f"\n  Report: {out}\n  Runtime table: {target}\n")
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Konu->yon tablosunu korpustan turet")
-    ap.add_argument("--min-kanit", type=int, default=MIN_KANIT)
+    setup_console()
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s | %(message)s")
+    ap = argparse.ArgumentParser(description="Derive the topic -> direction table from the corpus")
+    ap.add_argument("--min-evidence", type=int, default=MIN_EVIDENCE)
     args = ap.parse_args()
-    run(min_kanit=args.min_kanit)
+    run(min_evidence=args.min_evidence)

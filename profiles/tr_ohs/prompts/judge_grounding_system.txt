@@ -18,6 +18,6 @@ DENETİM KURALLARI:
 
 Çıktıyı YALNIZCA aşağıdaki JSON formatında ver, başka hiçbir metin ekleme:
 {
-  "nihai_yanit": "denetlenmiş son cevap",
-  "cikarilan": ["silinen veya düzeltilen ifadelerin kısa listesi"]
+  "final_answer": "denetlenmiş son cevap",
+  "removed": ["silinen veya düzeltilen ifadelerin kısa listesi"]
 }

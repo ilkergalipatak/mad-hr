@@ -1,0 +1,5 @@
+USER QUESTION:
+{question}
+
+CONTEXT (answer using only the provisions below):
+{context}

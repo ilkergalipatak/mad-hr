@@ -1,4 +1,4 @@
-"""Karsit Ajan — yalnizca ozel esaslar koleksiyonundan beslenir."""
+"""Opponent agent: sees only the special collection."""
 from __future__ import annotations
 
 from src.agents.base import BaseAgent
@@ -8,12 +8,12 @@ from src.schemas import RetrievedChunk
 
 
 class OpponentAgent(BaseAgent):
-    ajan_adi = "karsit"
+    agent_name = "opponent"
     system_prompt_name = "opponent_system"
 
     def __init__(self, retriever: Retriever, llm: VLLMClient | None = None) -> None:
         super().__init__(llm=llm)
         self._retriever = retriever
 
-    def retrieve(self, sorgu: str) -> list[RetrievedChunk]:
-        return self._retriever.search_ozel(sorgu)
+    def retrieve(self, query: str) -> list[RetrievedChunk]:
+        return self._retriever.search_special(query)

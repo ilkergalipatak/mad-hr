@@ -1,0 +1,13 @@
+{
+  "answer_headings": [
+    "Genel mevzuat",
+    "Özel esaslar",
+    "Normlar arası ilişki",
+    "Uygulanacak hüküm"
+  ],
+  "texts": {
+    "user_message": "SORU:\n{question}\n\nKANIT METİNLERİ:\n{evidence}\n\nTASLAK CEVAP:\n{answer}",
+    "evidence_item": "[K{index}]\n{text}",
+    "no_evidence": "(kanıt yok)"
+  }
+}

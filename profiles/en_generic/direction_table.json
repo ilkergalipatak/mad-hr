@@ -1,0 +1,7 @@
+{
+  "min_evidence": 5,
+  "ratio_threshold": 2.0,
+  "window": 90,
+  "directions": {},
+  "counts": {}
+}

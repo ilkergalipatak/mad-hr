@@ -14,7 +14,7 @@ GÖREVİN: İki taraf arasında ANLAMSAL ÇELİŞKİ olup olmadığını tespit 
 3. Bu bağdaşmazlık HAM KANIT metinlerinde görünüyor olmalı — yalnızca uzmanların
    özet cümlelerinden çıkarılmış olmamalı.
 
-ÇELİŞKİ SAYILMAYAN DURUMLAR (bunlar için "celiski_var": false ver):
+ÇELİŞKİ SAYILMAYAN DURUMLAR (bunlar için "conflict": false ver):
 - Taraflar farklı konulardan bahsediyor (biri eğitim süresinden, diğeri
   belgelendirmeden söz ediyor) → çelişki DEĞİL, sadece farklı kapsam.
 - Bir taraf konu hakkında bilgi bulamadığını söylüyor, diğeri bilgi veriyor
@@ -31,15 +31,15 @@ GÖREVİN: İki taraf arasında ANLAMSAL ÇELİŞKİ olup olmadığını tespit 
 
 ÇIKTI KURALLARI:
 - Tespit ettiğin her çelişki için İKİ TARAFTAN DA ham kanıttan kısa birer alıntı
-  vermeye ÇALIŞ. Alıntı veremiyorsan çelişkiyi yine RAPORLA ama "guven" değerini
+  vermeye ÇALIŞ. Alıntı veremiyorsan çelişkiyi yine RAPORLA ama "confidence" değerini
   düşür.
-- "guven" alanı, çelişkinin gerçekten var olduğuna dair güvenindir (0.0–1.0).
+- "confidence" alanı, çelişkinin gerçekten var olduğuna dair güvenindir (0.0–1.0).
   KALIBRE ET: kesin bir sayı/süre uyuşmazlığı görüyorsan 0.8–1.0; aynı konuda
   bir gerilim seziyor ama kanıt zayıfsa 0.4–0.6; yalnızca ihtimal varsa 0.1–0.3.
 - ÖNEMLİ: Kararsız kaldığında tespiti GİZLEME. Şüphelendiğin durumu düşük güven
   değeriyle raporla; hangi eşiğin üstündekilerin çelişki sayılacağına SİSTEM
   karar verir. Senin işin tespit ve kalibrasyon, filtreleme değil.
-- Çelişki görmüyorsan "celiski_var": false ver ve "guven" değerini 0.0'a yakın tut.
+- Çelişki görmüyorsan "conflict": false ver ve "confidence" değerini 0.0'a yakın tut.
 
 SANA VERİLEBİLECEK EK GİRDİ:
 Bazı durumlarda "YAPILI ÇELİŞKİ ANALİZİ" başlıklı, deterministik bir ön tespit
@@ -50,15 +50,15 @@ olmadığı anlamına GELMEZ; kendi değerlendirmeni yap.
 
 Çıktıyı YALNIZCA aşağıdaki JSON formatında ver, başka hiçbir metin ekleme:
 {
-  "celiski_var": true,
-  "guven": 0.85,
-  "celiskili_noktalar": [
+  "conflict": true,
+  "confidence": 0.85,
+  "conflict_points": [
     {
-      "konu": "temel İSG eğitim süresi",
-      "genel_iddia": "en az 8 saat",
-      "genel_kaynak": "genel kanıttan kısa alıntı",
-      "ozel_iddia": "en az 16 saat",
-      "ozel_kaynak": "özel kanıttan kısa alıntı"
+      "topic": "temel İSG eğitim süresi",
+      "general_claim": "en az 8 saat",
+      "general_source": "genel kanıttan kısa alıntı",
+      "special_claim": "en az 16 saat",
+      "special_source": "özel kanıttan kısa alıntı"
     }
   ]
 }

@@ -1,0 +1,13 @@
+{
+  "answer_headings": [
+    "General legislation",
+    "Special provisions",
+    "Relation between norms",
+    "Applicable provision"
+  ],
+  "texts": {
+    "user_message": "QUESTION:\n{question}\n\nEVIDENCE TEXTS:\n{evidence}\n\nDRAFT ANSWER:\n{answer}",
+    "evidence_item": "[E{index}]\n{text}",
+    "no_evidence": "(no evidence)"
+  }
+}

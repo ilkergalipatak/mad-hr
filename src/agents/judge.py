@@ -1,23 +1,19 @@
-"""Hakem Ajan — celiski tespiti ve hiyerarsik cozumleme.
+"""Judge agent: conflict detection and hierarchical resolution.
 
-plan.md S5.1 pseudocode'unu iki asamali olarak uygular:
-  Asama 1: anlamsal celiski tespiti (llm_verify_contradiction)
-  Asama 2a: celiski yoksa  -> iki yaniti sentezle
-  Asama 2b: celiski varsa  -> normlar hiyerarsisini isleterek cozumle
+Stage 1   conflict detection on the agents' drafts AND the raw evidence
+Stage 2a  no conflict -> structured synthesis of the two answers
+Stage 2b  conflict    -> hierarchical resolution (norm-relation protocol)
 
-v2 degisiklikleri ve olculmus gerekceleri:
+Before release every answer passes the numeric claim gate and the
+evidence-grounding pass.
 
-  1. KANIT TEMELLI TESPIT. v1'de Hakem yalnizca ajanlarin `taslak_yanit` ve
-     `celisen_bilgi` ozetlerini goruyordu; kaynak metni HIC gormuyordu.
-     Celiski, ozetler arasindaki parafrazlarda kayboldugu icin tespit recall'u
-     0.11-0.31 aralIginda kaliyordu. Artik her tarafin en guclu N parcasi
-     dogrudan Hakem'e sunulur.
-  2. GUVEN ESIGI. Celiskisiz 1200 soruda 208 yanlis pozitif (%17.3) uretiliyordu;
-     iki ajan farkli konulardan bahsettiginde model bunu celiski sayiyordu.
-     Tespit asamasi artik 0-1 arasi guven skoru dondurur ve
-     `settings.conflict_confidence_threshold` altindaki tespitler reddedilir.
-  3. Reasoning izi kapali (`enable_thinking_generation=False`) — hem gecikme
-     hem de ciktinin metne karismasi sorunu icin.
+Design notes:
+- The judge sees the raw evidence chunks, not only the agents' summaries;
+  numbers and durations are often lost in paraphrase.
+- LLM detections carry a confidence score; detections below
+  `settings.conflict_confidence_threshold` are rejected.
+- Final decision: structured channel OR (LLM detection above threshold) OR
+  router gate (when `settings.judge_gate_trigger` is on).
 """
 from __future__ import annotations
 
@@ -25,354 +21,317 @@ import logging
 
 from config.settings import settings
 from src.llm.vllm_client import VLLMClient
-from src.prompts import load_prompt
-from src.schemas import AgentResponse, DogrulamaKaydi, JudgeVerdict, RetrievedChunk
-from src.verification.grounding import grounding_uygula
+from src.profile import get_profile
+from src.schemas import AgentResponse, JudgeVerdict, RetrievedChunk, VerificationRecord
 from src.verification.claim_gate import (
-    KapiKarari,
-    dogrula_ve_karar_ver,
-    yeniden_uretim_talimati,
+    GateDecision,
+    regeneration_instruction,
+    verify_and_decide,
 )
+from src.verification.grounding import apply_grounding
 
 logger = logging.getLogger(__name__)
 
 
-def _format_side(resp: AgentResponse, etiket: str, norm_aciklama: str) -> str:
-    iddialar = "\n".join(f"  - {x}" for x in resp.celisen_bilgi) or "  (belirtilmedi)"
-    kaynaklar = (
-        ", ".join(sorted({c.kaynak_dosya for c in resp.citations if c.kaynak_dosya}))
-        or "(belirtilmedi)"
+def _format_side(resp: AgentResponse, label: str, description: str) -> str:
+    profile = get_profile()
+    not_specified = profile.text("not_specified")
+    claims = "\n".join(f"  - {x}" for x in resp.claims) or f"  {not_specified}"
+    sources = (
+        ", ".join(sorted({c.source_file for c in resp.citations if c.source_file}))
+        or not_specified
     )
-    return (
-        f"=== {etiket} ({norm_aciklama}) ===\n"
-        f"Taslak yanit:\n{resp.taslak_yanit}\n\n"
-        f"Somut iddialar:\n{iddialar}\n\n"
-        f"Dayanak dosyalar: {kaynaklar}\n"
+    return profile.text(
+        "side_block",
+        label=label,
+        description=description,
+        draft=resp.draft_answer,
+        claims=claims,
+        sources=sources,
     )
 
 
 def _format_evidence(
     chunks: list[RetrievedChunk] | None,
-    etiket: str,
+    tag: str,
     per_side: int | None = None,
     char_limit: int | None = None,
 ) -> str:
-    """Hakem'e sunulacak ham kanit blogu.
-
-    Ozet degil kaynak metin: sayisal degerler ve sure ifadeleri parafrazda
-    kayboldugu icin celiski tespiti dogrudan kanit uzerinden yapilir.
-    """
+    """Raw evidence block shown to the judge (source text, not a summary)."""
     if not chunks:
         return ""
+    profile = get_profile()
     per_side = per_side or settings.judge_evidence_per_side
     char_limit = char_limit or settings.judge_evidence_chars
 
-    bloklar = []
+    blocks = []
     for i, rc in enumerate(chunks[:per_side], 1):
         m = rc.chunk.metadata
-        ref = m.kaynak_dosya + (f", {m.madde_no}" if m.madde_no else "")
-        metin = rc.chunk.text[:char_limit]
-        bloklar.append(f"[{etiket}-{i}] ({ref})\n{metin}")
-    return f"=== {etiket} TARAFININ HAM KANITI ===\n" + "\n\n".join(bloklar) + "\n"
+        ref = m.source_file + (f", {m.article_no}" if m.article_no else "")
+        blocks.append(
+            profile.text("evidence_item", tag=tag, index=i, ref=ref, text=rc.chunk.text[:char_limit])
+        )
+    return profile.text("evidence_header", tag=tag) + "\n\n".join(blocks) + "\n"
+
+
+def _conflict_points_to_text(points: list, general_tag: str, special_tag: str) -> list[str]:
+    """Conflict points arrive either as plain strings or as structured dicts."""
+    out: list[str] = []
+    for p in points:
+        if isinstance(p, dict):
+            topic = p.get("topic") or ""
+            g = p.get("general_claim") or ""
+            s = p.get("special_claim") or ""
+            gs = p.get("general_source") or ""
+            ss = p.get("special_source") or ""
+            line = f"{topic}: {general_tag}='{g}'"
+            if gs:
+                line += f" ({gs})"
+            line += f" | {special_tag}='{s}'"
+            if ss:
+                line += f" ({ss})"
+            out.append(line.strip())
+        else:
+            out.append(str(p).strip())
+    return [x for x in out if x]
 
 
 class Judge:
     def __init__(self, llm: VLLMClient | None = None) -> None:
+        profile = get_profile()
         self.llm = llm or VLLMClient()
-        self.detect_system = load_prompt("judge_detect_system")
+        self.detect_system = profile.prompt("judge_detect_system")
         # Structured four-heading output (general legislation / special
-        # provisions / norm relation / applicable provision).
-        self.resolve_system = load_prompt("judge_resolve_system")
-        self.synthesis_system = load_prompt("judge_synthesis_system")
+        # provisions / relation between norms / applicable provision).
+        self.resolve_system = profile.prompt("judge_resolve_system")
+        self.synthesis_system = profile.prompt("judge_synthesis_system")
 
     def _drafts_block(
         self,
-        soru: str,
-        savunucu: AgentResponse,
-        karsit: AgentResponse,
-        genel_chunks: list[RetrievedChunk] | None = None,
-        ozel_chunks: list[RetrievedChunk] | None = None,
+        question: str,
+        advocate: AgentResponse,
+        opponent: AgentResponse,
+        general_chunks: list[RetrievedChunk] | None = None,
+        special_chunks: list[RetrievedChunk] | None = None,
     ) -> str:
-        bloklar = [
-            f"KULLANICI SORUSU:\n{soru}\n",
-            _format_side(savunucu, "SAVUNUCU", "genel mevzuat — kanun/genel yonetmelik"),
+        profile = get_profile()
+        blocks = [
+            profile.text("user_question", question=question) + "\n",
+            _format_side(advocate, profile.text("advocate_label"), profile.text("advocate_description")),
             "",
-            _format_side(karsit, "KARSIT", "ozel esaslar — sektor/tehlike sinifi ozel hukum"),
+            _format_side(opponent, profile.text("opponent_label"), profile.text("opponent_description")),
         ]
-        # Ajan nesnesindeki retrieved alani zaten kendi baglamini tasir; pipeline
-        # ayrica gecerse onu tercih ederiz.
-        kanit_genel = genel_chunks if genel_chunks is not None else savunucu.retrieved
-        kanit_ozel = ozel_chunks if ozel_chunks is not None else karsit.retrieved
-        ev_g = _format_evidence(kanit_genel, "GENEL")
-        ev_o = _format_evidence(kanit_ozel, "OZEL")
-        if ev_g or ev_o:
-            bloklar += ["", ev_g, ev_o]
-        return "\n".join(b for b in bloklar if b is not None)
+        # Chunks passed by the pipeline take precedence over the agents' own context.
+        general_evidence = general_chunks if general_chunks is not None else advocate.retrieved
+        special_evidence = special_chunks if special_chunks is not None else opponent.retrieved
+        ev_g = _format_evidence(general_evidence, profile.text("general_tag"))
+        ev_s = _format_evidence(special_evidence, profile.text("special_tag"))
+        if ev_g or ev_s:
+            blocks += ["", ev_g, ev_s]
+        return "\n".join(blocks)
 
     async def deliberate(
         self,
-        soru: str,
-        savunucu: AgentResponse,
-        karsit: AgentResponse,
-        genel_chunks: list[RetrievedChunk] | None = None,
-        ozel_chunks: list[RetrievedChunk] | None = None,
-        yapili_rapor: str = "",
-        yapili_celiski: bool = False,
-        kapi_olasiligi: float | None = None,
+        question: str,
+        advocate: AgentResponse,
+        opponent: AgentResponse,
+        general_chunks: list[RetrievedChunk] | None = None,
+        special_chunks: list[RetrievedChunk] | None = None,
+        structured_report: str = "",
+        structured_conflict: bool = False,
+        gate_probability: float | None = None,
     ) -> JudgeVerdict:
-        """Celiski tespiti + hiyerarsik cozumleme.
+        """Conflict detection followed by hierarchical resolution or synthesis.
 
         Args:
-            yapili_rapor: `conflict_resolver.analiz_et(...).hakeme_metin()` cikti
-                metni. Deterministik ON TESPIT olarak detect prompt'una eklenir.
-            yapili_celiski: yapili kanal celiski buldu mu (bagimsiz kanit).
-
-        KARAR BIRLESIMI — olculmus gerekce:
-            deontik kanal  precision 0.647, specificity 0.995
-            sayisal kanal  precision 0.267
-            LLM (kati)     precision 0.42, recall 0.012  <- fazla muhafazakar
-            LLM (v1)       precision 0.29, recall 0.106
-            hibrit (VEYA)  precision 0.308, recall 0.135  <- en iyi F1
-
-        Ilk tam kosumda LLM tek basina 801 celiskili soruda yalnizca 10 tespit
-        uretti (recall 0.012) — tavan analizinde bulunan retrieval sinirinin
-        (~0.12) onda biri. Yani sinirlayici etken retrieval degil, guven esigi
-        ve prompt'un oz-sansur talimatiydi. Bu nedenle:
-          final = yapili_celiski VEYA (llm_celiski VE guven >= esik)
-        Yapili kanal kanita dayali oldugu icin esikten BAGIMSIZ gecerlidir.
+            structured_report: text of `conflict_resolver.analyze(...).to_judge_text()`,
+                appended to the detection input as deterministic pre-detection.
+            structured_conflict: whether the structured channel found a conflict
+                (independent, evidence-based signal).
+            gate_probability: router conflict probability.
         """
-        drafts = self._drafts_block(soru, savunucu, karsit, genel_chunks, ozel_chunks)
-        if yapili_rapor:
-            drafts = drafts + "\n\n" + yapili_rapor
-        tum_citations = savunucu.citations + karsit.citations
+        profile = get_profile()
+        drafts = self._drafts_block(question, advocate, opponent, general_chunks, special_chunks)
+        if structured_report:
+            drafts = drafts + "\n\n" + structured_report
+        all_citations = advocate.citations + opponent.citations
 
-        # --- Asama 1: celiski tespiti (LLM + yapili kanal birlesimi) ---
+        # --- Stage 1: conflict detection (LLM + structured channel) ---
         det = await self.llm.chat_json(self.detect_system, drafts)
-        ham_celiski = bool(det.get("celiski_var", False))
-        noktalar = det.get("celiskili_noktalar", []) or []
+        llm_raw = bool(det.get("conflict", False))
+        points = det.get("conflict_points", []) or []
 
-        guven = det.get("guven", None)
+        confidence = det.get("confidence", None)
         try:
-            guven_f = float(guven) if guven is not None else None
+            confidence_f = float(confidence) if confidence is not None else None
         except (TypeError, ValueError):
-            guven_f = None
+            confidence_f = None
 
-        esik = settings.conflict_confidence_threshold
-        llm_kabul = ham_celiski and (guven_f is None or guven_f >= esik)
-        if ham_celiski and not llm_kabul:
-            logger.info(
-                "LLM tespiti guven esiginin altinda (%.2f < %.2f)", guven_f, esik
-            )
-        # Kanit alintisi olmayan LLM tespiti, yapili kanal da desteklemiyorsa
-        # reddedilir (ozetlere dayali tespit riski). Yapili kanal destekliyorsa
-        # kanit zaten deterministik olarak vardir.
-        if llm_kabul and not noktalar and not yapili_celiski:
-            llm_kabul = False
-            logger.info("LLM tespiti gerekcesiz ve yapili destek yok, reddedildi")
+        threshold = settings.conflict_confidence_threshold
+        llm_accepted = llm_raw and (confidence_f is None or confidence_f >= threshold)
+        if llm_raw and not llm_accepted:
+            logger.info("LLM detection below the confidence threshold (%.2f < %.2f)", confidence_f, threshold)
+        # An LLM detection without any evidence quote is rejected unless the
+        # structured channel supports it.
+        if llm_accepted and not points and not structured_conflict:
+            llm_accepted = False
+            logger.info("LLM detection without justification and without structured support; rejected")
 
-        # Router kapi olasiligi da karar ortagi (bkz. settings.judge_gate_trigger).
-        kapi_tespit = bool(
+        gate_triggered = bool(
             settings.judge_gate_trigger
-            and kapi_olasiligi is not None
-            and kapi_olasiligi >= settings.conflict_gate_threshold
+            and gate_probability is not None
+            and gate_probability >= settings.conflict_gate_threshold
         )
-        celiski_var = bool(yapili_celiski or llm_kabul or kapi_tespit)
+        conflict = bool(structured_conflict or llm_accepted or gate_triggered)
         logger.info(
-            "Hakem: celiski_var=%s (llm_ham=%s guven=%s llm_kabul=%s yapili=%s)",
-            celiski_var, ham_celiski, guven_f, llm_kabul, yapili_celiski,
+            "Judge: conflict=%s (llm_raw=%s confidence=%s llm_accepted=%s structured=%s gate=%s)",
+            conflict, llm_raw, confidence_f, llm_accepted, structured_conflict, gate_triggered,
         )
 
-        # Ham sinyaller kayda gecer: esik bir daha kor kalibre edilmesin.
-        tespit_izi = {
-            "llm_ham_tespit": ham_celiski,
-            "llm_guven": guven_f,
-            "llm_kabul": llm_kabul,
-            "yapili_tespit": bool(yapili_celiski),
-            "kanit_alintisi_sayisi": len(noktalar),
-            "esik": esik,
-            "kapi_olasiligi": kapi_olasiligi,
-            "kapi_tespit": kapi_tespit,
+        detection_trace = {
+            "llm_raw_detection": llm_raw,
+            "llm_confidence": confidence_f,
+            "llm_accepted": llm_accepted,
+            "structured_detection": bool(structured_conflict),
+            "evidence_quote_count": len(points),
+            "threshold": threshold,
+            "gate_probability": gate_probability,
+            "gate_triggered": gate_triggered,
         }
 
-        # Kanit metinleri: guvenlik kapisi yaniti bunlara karsi dogrular.
-        kanit_metinleri = [
+        # Evidence texts against which the gate and the grounding pass check the answer.
+        evidence_texts = [
             rc.chunk.text
-            for rc in ((genel_chunks or savunucu.retrieved) or [])
-            + ((ozel_chunks or karsit.retrieved) or [])
+            for rc in ((general_chunks or advocate.retrieved) or [])
+            + ((special_chunks or opponent.retrieved) or [])
         ]
 
-        # --- Asama 2b: celiski varsa hiyerarsik cozumleme ---
-        if celiski_var:
-            nokta_metin = _noktalari_metne_cevir(noktalar)
-            if not nokta_metin:
-                # Yalnizca kapi tetikledi; somut nokta yok. Hakem'den
-                # karsilastirma istenir, gercek celiski yoksa belirtmesi.
-                # Neutral instruction when only the router gate fired.
-                nokta_metin = [
-                    "Yönlendirici kapı, GENEL ve ÖZEL hükümlerin bu soruda "
-                    "birbirini etkilediğini bildirdi; somut nokta çıkarılamadı. "
-                    "İki hükmü aynı konu üzerinden karşılaştır ve aralarındaki "
-                    "norm ilişkisini (lex specialis, koruyucu taban, sessizlik "
-                    "veya birlikte uygulama) belirleyerek uygulanacak hükmü ver."
-                ]
-            resolve_user = drafts + "\n\nTESPİT EDİLEN ÇELİŞKİLER:\n" + "\n".join(
-                f"- {n}" for n in nokta_metin
+        # --- Stage 2b: hierarchical resolution ---
+        if conflict:
+            point_lines = _conflict_points_to_text(
+                points, profile.text("general_tag"), profile.text("special_tag")
+            )
+            if not point_lines:
+                # Only the gate fired; ask for a neutral comparison of the two provisions.
+                point_lines = [profile.text("gate_only_instruction")]
+            resolve_user = drafts + profile.text("detected_conflicts_header") + "\n".join(
+                f"- {line}" for line in point_lines
             )
             res = await self.llm.chat_json(self.resolve_system, resolve_user)
-            yanit, kayit = await self._guvenlik_kapisi(
-                str(res.get("nihai_yanit", "")).strip(),
-                kanit_metinleri,
+            answer, record = await self._claim_gate(
+                str(res.get("final_answer", "")).strip(),
+                evidence_texts,
                 self.resolve_system,
                 resolve_user,
             )
-            yanit = await self._grounding(soru, kanit_metinleri, yanit)
+            answer = await self._grounding(question, evidence_texts, answer)
             return JudgeVerdict(
-                nihai_yanit=yanit,
-                celiski_tespit_edildi=True,
-                gecersiz_kilinan=res.get("gecersiz_kilinan") or None,
-                yururlukteki_hukum=res.get("yururlukteki_hukum") or None,
-                gerekce=res.get("gerekce") or None,
-                tum_citations=tum_citations,
-                koruyucu_yorum_uygulandi=bool(res.get("koruyucu_yorum_uygulandi", False)),
-                dogrulama=self._insan_incelemesi_birlestir(
-                    kayit, bool(res.get("insan_incelemesi_gerekli", False))
-                ),
-                tespit_izi=tespit_izi,
+                final_answer=answer,
+                conflict_detected=True,
+                overridden_provision=res.get("overridden_provision") or None,
+                applicable_provision=res.get("applicable_provision") or None,
+                justification=res.get("justification") or None,
+                all_citations=all_citations,
+                protective_interpretation_applied=bool(res.get("protective_interpretation_applied", False)),
+                verification=self._merge_human_review(record, bool(res.get("human_review_required", False))),
+                detection_trace=detection_trace,
             )
 
-        # --- Asama 2a: celiski yoksa sentez ---
+        # --- Stage 2a: structured synthesis ---
         res = await self.llm.chat_json(self.synthesis_system, drafts)
-        yanit, kayit = await self._guvenlik_kapisi(
-            str(res.get("nihai_yanit", "")).strip(),
-            kanit_metinleri,
+        answer, record = await self._claim_gate(
+            str(res.get("final_answer", "")).strip(),
+            evidence_texts,
             self.synthesis_system,
             drafts,
         )
-        yanit = await self._grounding(soru, kanit_metinleri, yanit)
+        answer = await self._grounding(question, evidence_texts, answer)
         return JudgeVerdict(
-            nihai_yanit=yanit,
-            celiski_tespit_edildi=False,
-            gerekce=res.get("gerekce") or None,
-            tum_citations=tum_citations,
-            dogrulama=kayit,
-            tespit_izi=tespit_izi,
+            final_answer=answer,
+            conflict_detected=False,
+            justification=res.get("justification") or None,
+            all_citations=all_citations,
+            verification=record,
+            detection_trace=detection_trace,
         )
 
-    async def _grounding(self, soru: str, kanit_metinleri: list[str], yanit: str) -> str:
-        """Yayin oncesi kanit-dogrulama adimi (bozuk ciktida taslak korunur)."""
-        if not settings.judge_grounding_pass or not yanit:
-            return yanit
-        yeni, kabul, _ = await grounding_uygula(self.llm, soru, kanit_metinleri, yanit)
-        if not kabul:
-            logger.info("Grounding ciktisi reddedildi; taslak korundu")
-        return yeni
+    async def _grounding(self, question: str, evidence_texts: list[str], answer: str) -> str:
+        """Evidence-grounding pass (the draft is kept if the output is malformed)."""
+        if not settings.judge_grounding_pass or not answer:
+            return answer
+        new_answer, accepted, _ = await apply_grounding(self.llm, question, evidence_texts, answer)
+        if not accepted:
+            logger.info("Grounding output rejected; keeping the draft")
+        return new_answer
 
     @staticmethod
-    def _insan_incelemesi_birlestir(
-        kayit: DogrulamaKaydi | None, hakem_isaretledi: bool
-    ) -> DogrulamaKaydi | None:
-        """Hakem'in ve guvenlik kapisinin insan-incelemesi isaretlerini birlestirir.
-
-        Kritik sistemde iki bagimsiz kaynak da eskalasyon isteyebilir: Hakem
-        (koruyucu yorum / belirsizlik) ve kapi (dayanaksiz iddia). Ikisinden
-        biri isaretlediyse yanit insan onayina gider.
-        """
-        if kayit is None:
-            if not hakem_isaretledi:
+    def _merge_human_review(
+        record: VerificationRecord | None, judge_flagged: bool
+    ) -> VerificationRecord | None:
+        """Combine the human-review flags of the judge and of the claim gate."""
+        if record is None:
+            if not judge_flagged:
                 return None
-            return DogrulamaKaydi(
-                insan_incelemesi_gerekli=True,
-                aciklama="Hakem belirsizlik/koruyucu yorum nedeniyle isaretledi.",
+            return VerificationRecord(
+                human_review_required=True,
+                note="Flagged by the judge (uncertainty or protective interpretation).",
             )
-        if hakem_isaretledi:
-            kayit.insan_incelemesi_gerekli = True
-            kayit.aciklama = (
-                kayit.aciklama + " | Hakem de insan incelemesi isaretledi."
-            ).strip(" |")
-        return kayit
+        if judge_flagged:
+            record.human_review_required = True
+            record.note = (record.note + " | Also flagged by the judge.").strip(" |")
+        return record
 
-    async def _guvenlik_kapisi(
+    async def _claim_gate(
         self,
-        yanit: str,
-        kanit_metinleri: list[str],
+        answer: str,
+        evidence_texts: list[str],
         system_prompt: str,
         user_prompt: str,
-    ) -> tuple[str, DogrulamaKaydi | None]:
-        """Yayin oncesi sayisal dayanak denetimi + bir kez yeniden uretim.
+    ) -> tuple[str, VerificationRecord | None]:
+        """Pre-release numeric claim check with one regeneration attempt.
 
-        Kritik sistem gerekcesi: olculen tip kiriliminda MAD-HR'in en zayif
-        noktasi mevzuat numaralari (%14 dayanaksiz, 814 iddia) — yani kanun
-        numaralari baglamdan degil parametrik hafizadan geliyordu. Bu kapi
-        boyle bir iddiayi yayindan once yakalar.
+        Numbers that are not supported by the evidence (often law numbers
+        recalled from parametric memory) are caught before release.
         """
         if not settings.use_claim_gate:
-            return yanit, None
+            return answer, None
 
-        sonuc = dogrula_ve_karar_ver(yanit, kanit_metinleri)
-        yeniden_denendi = False
+        result = verify_and_decide(answer, evidence_texts)
+        regenerated = False
 
-        # Dayanaksiz iddia varsa modele yapili geri bildirim verip bir kez
-        # daha uretmesini iste. Gecikme maliyeti bilincli kabul edilir.
-        if (
-            sonuc.karar is not KapiKarari.GECTI
-            and settings.gate_regenerate_attempts > 0
-        ):
+        if result.decision is not GateDecision.PASSED and settings.gate_regenerate_attempts > 0:
             for _ in range(settings.gate_regenerate_attempts):
-                yeniden_denendi = True
-                talimat = yeniden_uretim_talimati(sonuc.dayanaksiz_iddialar)
+                regenerated = True
+                instruction = regeneration_instruction(result.unsupported_claims)
                 try:
-                    tekrar = await self.llm.chat_json(
-                        system_prompt, user_prompt + "\n\n" + talimat
-                    )
+                    retry = await self.llm.chat_json(system_prompt, user_prompt + "\n\n" + instruction)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("Kapi yeniden uretimi basarisiz: %s", exc)
+                    logger.warning("Gate regeneration failed: %s", exc)
                     break
-                yeni_yanit = str(tekrar.get("nihai_yanit", "")).strip()
-                if not yeni_yanit:
+                new_answer = str(retry.get("final_answer", "")).strip()
+                if not new_answer:
                     break
-                yeni_sonuc = dogrula_ve_karar_ver(yeni_yanit, kanit_metinleri)
-                # Yalnizca iyilesme varsa kabul et.
-                if yeni_sonuc.dayanaksiz_sayisi < sonuc.dayanaksiz_sayisi:
-                    sonuc = yeni_sonuc
-                if sonuc.karar is KapiKarari.GECTI:
+                new_result = verify_and_decide(new_answer, evidence_texts)
+                # Accept the regeneration only if it improves.
+                if new_result.unsupported_count < result.unsupported_count:
+                    result = new_result
+                if result.decision is GateDecision.PASSED:
                     break
 
-        kayit = DogrulamaKaydi(
-            kapi_karari=sonuc.karar.value,
-            toplam_sayisal_iddia=sonuc.toplam_iddia,
-            dayanakli_iddia=sonuc.dayanakli_iddia,
-            dayanaksiz_iddialar=sonuc.dayanaksiz_iddialar,
-            yeniden_uretim_denendi=yeniden_denendi,
-            insan_incelemesi_gerekli=sonuc.insan_incelemesi_gerekli,
-            aciklama=sonuc.aciklama,
+        record = VerificationRecord(
+            gate_decision=result.decision.value,
+            total_numeric_claims=result.total_claims,
+            supported_claims=result.supported_claims,
+            unsupported_claims=result.unsupported_claims,
+            regeneration_attempted=regenerated,
+            human_review_required=result.human_review_required,
+            note=result.note,
         )
-        if sonuc.karar is not KapiKarari.GECTI:
+        if result.decision is not GateDecision.PASSED:
             logger.info(
-                "Guvenlik kapisi: %s | dayanaksiz=%d | %s",
-                sonuc.karar.value,
-                sonuc.dayanaksiz_sayisi,
-                sonuc.aciklama,
+                "Claim gate: %s | unsupported=%d | %s",
+                result.decision.value,
+                result.unsupported_count,
+                result.note,
             )
-        return sonuc.yanit, kayit
-
-
-def _noktalari_metne_cevir(noktalar: list) -> list[str]:
-    """Celiski noktalari duz metin veya yapili sozluk olarak gelebilir."""
-    out: list[str] = []
-    for n in noktalar:
-        if isinstance(n, dict):
-            konu = n.get("konu") or n.get("baslik") or ""
-            g = n.get("genel_iddia") or n.get("savunucu") or ""
-            o = n.get("ozel_iddia") or n.get("karsit") or ""
-            gk = n.get("genel_kaynak") or ""
-            ok = n.get("ozel_kaynak") or ""
-            parca = f"{konu}: GENEL='{g}'"
-            if gk:
-                parca += f" ({gk})"
-            parca += f" | OZEL='{o}'"
-            if ok:
-                parca += f" ({ok})"
-            out.append(parca.strip())
-        else:
-            out.append(str(n).strip())
-    return [x for x in out if x]
+        return result.answer, record

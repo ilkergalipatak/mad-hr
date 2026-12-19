@@ -1,5 +1,5 @@
 KULLANICI SORUSU:
-{soru}
+{question}
 
 BAĞLAM (yalnızca aşağıdaki maddeleri kullanarak yanıt ver):
-{baglam}
+{context}

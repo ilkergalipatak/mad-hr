@@ -1,8 +1,9 @@
-"""multilingual-e5-large gomme motoru (sentence-transformers, surec-ici).
+"""In-process embedding model (sentence-transformers, default multilingual-e5-large).
 
-e5 ailesi asimetrik on-ek bekler:
-  - belge:  "passage: ..."
-  - sorgu:  "query: ..."
+The e5 model family expects asymmetric prefixes:
+  - passage:  "passage: ..."
+  - query:    "query: ..."
+These prefixes are model-specific, not language-specific, so they live here.
 """
 from __future__ import annotations
 
@@ -11,6 +12,9 @@ import logging
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
+
+PASSAGE_PREFIX = "passage: "
+QUERY_PREFIX = "query: "
 
 
 class Embedder:
@@ -22,10 +26,12 @@ class Embedder:
         device = settings.embed_device
         try:
             self.model = SentenceTransformer(settings.embed_model, device=device)
-        except Exception as exc:  # noqa: BLE001 - GPU yoksa CPU'ya dus
-            logger.warning("Embedding cihazi '%s' acilamadi (%s), CPU'ya dusuluyor", device, exc)
+        except Exception as exc:  # noqa: BLE001 - fall back to CPU without a GPU
+            logger.warning(
+                "Could not open embedding device '%s' (%s), falling back to CPU", device, exc
+            )
             self.model = SentenceTransformer(settings.embed_model, device="cpu")
-        logger.info("Embedding modeli yuklendi: %s", settings.embed_model)
+        logger.info("Embedding model loaded: %s", settings.embed_model)
 
     @classmethod
     def get(cls) -> "Embedder":
@@ -34,12 +40,12 @@ class Embedder:
         return cls._instance
 
     def embed_passages(self, texts: list[str]) -> list[list[float]]:
-        prefixed = [f"passage: {t}" for t in texts]
+        prefixed = [f"{PASSAGE_PREFIX}{t}" for t in texts]
         vecs = self.model.encode(
             prefixed, normalize_embeddings=True, show_progress_bar=len(texts) > 64
         )
         return [v.tolist() for v in vecs]
 
     def embed_query(self, text: str) -> list[float]:
-        vec = self.model.encode(f"query: {text}", normalize_embeddings=True)
+        vec = self.model.encode(f"{QUERY_PREFIX}{text}", normalize_embeddings=True)
         return vec.tolist()

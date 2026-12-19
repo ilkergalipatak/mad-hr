@@ -1,0 +1,25 @@
+{
+  "patterns": {
+    "substitution": "yerine\\s+gec|yerini\\s+al|ikame\\s+ed|yerine\\s+kullanil|yeterli\\s+sayil(ir|maktadir)|gerek\\s+kalmaz",
+    "exemption": "\\bmuaf\\b|gerek\\s+yoktur|gerekmez|zorunlu\\s+degil|istisna\\s+tut|kapsam\\s+disi|haric\\s+tutul",
+    "obligation": "yukumlu|zorunlu|sarttir|gerekir|gereklidir|malidir|melidir|mecburi|yapmak\\s+zorunda",
+    "statute_source": "\\d{4}\\s*sayili|kanun|yonetmelik|teblig",
+    "negation": "yerine\\s+gecm(ez|ey|em)|yerini\\s+alm(az|ay|am)|ikame\\s+etm(ez|ey|em)|yeterli\\s+say(ilmaz|ilamaz)|gecerli\\s+degil"
+  },
+  "labels": {
+    "relations": {
+      "substitution": "ikame",
+      "exemption": "muafiyet",
+      "complementary": "tamamlayici",
+      "specification": "somutlastirma",
+      "none": "yok"
+    }
+  },
+  "texts": {
+    "summary": "{relation}{suffix}: '{statement}'",
+    "already_rejected_suffix": " (metin ikameyi zaten reddediyor)",
+    "rationale_rejected_by_text": "Ozel duzenleme genel yukumlulugun yerine gecmedigini kendisi belirtiyor; genel yukumluluk devam eder, ozel arac tamamlayicidir.",
+    "rationale_exemption": "Ozel duzenleme yukumlulukten muafiyet iddia ediyor. Alt duzey bir duzenleme kanunla kurulmus yukumlulugu daraltamaz; genel yukumluluk gecerlidir ve durum insan incelemesine isaretlenmistir.",
+    "rationale_substitution": "Ozel arac genel yukumlulugun yerine gectigi izlenimi veriyor. Deontik koruyucu taban: kanunla kurulmus yukumluluk ikame edilemez; genel yukumluluk devam eder, ozel arac tamamlayici sayilir. Durum insan incelemesine isaretlenmistir."
+  }
+}

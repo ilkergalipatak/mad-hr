@@ -1,0 +1,248 @@
+{
+  "topics": {
+    "emergency": [
+      "emergency",
+      "drill",
+      "evacuation",
+      "fire",
+      "extinguish",
+      "alarm"
+    ],
+    "lighting": [
+      "lighting",
+      "illuminance",
+      "lux"
+    ],
+    "certification": [
+      "certificate",
+      "certification",
+      "qualification",
+      "licence",
+      "license"
+    ],
+    "working_time": [
+      "working time",
+      "working hours",
+      "daily work",
+      "weekly work",
+      "overtime",
+      "shift"
+    ],
+    "storage": [
+      "storage",
+      "warehouse",
+      "stockpil",
+      "stacking"
+    ],
+    "rest": [
+      "rest period",
+      "rest break",
+      "break",
+      "pause"
+    ],
+    "training": [
+      "training",
+      "course",
+      "refresher",
+      "instruction"
+    ],
+    "electrical": [
+      "electric",
+      "earthing",
+      "grounding",
+      "voltage",
+      "insulation"
+    ],
+    "noise": [
+      "noise",
+      "sound pressure",
+      "exposure action value",
+      "decibel"
+    ],
+    "ventilation": [
+      "ventilation",
+      "air change",
+      "air velocity"
+    ],
+    "first_aid": [
+      "first aid",
+      "first-aid",
+      "infirmary"
+    ],
+    "ohs_specialist": [
+      "safety specialist",
+      "safety officer",
+      "safety professional",
+      "assignment time"
+    ],
+    "ppe": [
+      "personal protective",
+      "ppe",
+      "helmet",
+      "gloves",
+      "mask",
+      "goggles",
+      "safety shoes",
+      "safety footwear"
+    ],
+    "periodic_inspection": [
+      "periodic inspection",
+      "periodic examination",
+      "periodic maintenance",
+      "inspection interval",
+      "examination interval"
+    ],
+    "risk_assessment": [
+      "risk assessment",
+      "risk analysis",
+      "hazard identification"
+    ],
+    "health_surveillance": [
+      "health surveillance",
+      "medical examination",
+      "health examination",
+      "medical test"
+    ],
+    "vibration": [
+      "vibration"
+    ],
+    "dust_chemical": [
+      "dust",
+      "chemical",
+      "exposure limit",
+      "limit value",
+      "threshold limit",
+      "concentration",
+      "asbestos",
+      "silica"
+    ],
+    "work_at_height": [
+      "work at height",
+      "working at height",
+      "guardrail",
+      "guard rail",
+      "fall protection",
+      "fall arrest",
+      "platform",
+      "scaffold",
+      "safety harness"
+    ]
+  },
+  "min_qualifiers": [
+    "at least",
+    "minimum",
+    "no less than",
+    "not less than",
+    "lower limit"
+  ],
+  "max_qualifiers": [
+    "at most",
+    "maximum",
+    "no more than",
+    "not more than",
+    "shall not exceed",
+    "must not exceed",
+    "not to exceed",
+    "upper limit",
+    "up to"
+  ],
+  "period_markers": [
+    "interval",
+    "periodic",
+    "cycle",
+    "thereafter"
+  ],
+  "mandatory_markers": [
+    "shall",
+    "must",
+    "required",
+    "obliged",
+    "obligation",
+    "mandatory",
+    "prohibited",
+    "is to be",
+    "are to be",
+    "provided that"
+  ],
+  "advisory_markers": [
+    "should",
+    "recommended",
+    "may",
+    "preferably",
+    "where possible",
+    "where practicable",
+    "good practice"
+  ],
+  "labels": {
+    "topics": {
+      "emergency": "emergency",
+      "lighting": "lighting",
+      "certification": "certification",
+      "working_time": "working_time",
+      "storage": "storage",
+      "rest": "rest",
+      "training": "training",
+      "electrical": "electrical",
+      "noise": "noise",
+      "ventilation": "ventilation",
+      "first_aid": "first_aid",
+      "ohs_specialist": "ohs_specialist",
+      "ppe": "ppe",
+      "periodic_inspection": "periodic_inspection",
+      "risk_assessment": "risk_assessment",
+      "health_surveillance": "health_surveillance",
+      "vibration": "vibration",
+      "dust_chemical": "dust_chemical",
+      "work_at_height": "work_at_height"
+    },
+    "units": {
+      "cm": "cm",
+      "day": "day",
+      "db": "db",
+      "degree": "degree",
+      "hour": "hour",
+      "kg": "kg",
+      "litre": "litre",
+      "lux": "lux",
+      "m2": "m2",
+      "m3": "m3",
+      "metre": "metre",
+      "minute": "minute",
+      "mm": "mm",
+      "month": "month",
+      "person": "person",
+      "times": "times",
+      "ton": "ton",
+      "week": "week",
+      "year": "year"
+    },
+    "qualifiers": {
+      "min": "min",
+      "max": "max",
+      "period": "period",
+      "exact": "exact"
+    },
+    "directions": {
+      "amount": "amount",
+      "limit": "limit",
+      "period": "period",
+      "undetermined": "undetermined"
+    },
+    "layers": {
+      "text": "text",
+      "text_provision": "text_provision",
+      "corpus": "corpus",
+      "mixed": "mixed",
+      "undetermined": "undetermined"
+    }
+  },
+  "texts": {
+    "direction_undetermined": "The protective direction could not be determined (no text marker and not derivable from the corpus).",
+    "direction_mismatch": "The two sides express different dimensions (direction_a={direction_a}/{layer_a}, direction_b={direction_b}/{layer_b}); they cannot be compared.",
+    "equal_values": "The values are equal.",
+    "amount_rationale": "Amount dimension: the larger value is more protective ({value_a} vs {value_b} {unit}) [direction source: {layer}].",
+    "smaller_rationale": "{label}: the smaller value is more protective ({value_a} vs {value_b} {unit}) [direction source: {layer}].",
+    "limit_label": "Limit value",
+    "period_label": "Inspection period"
+  }
+}

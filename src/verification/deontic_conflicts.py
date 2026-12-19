@@ -1,39 +1,32 @@
-"""Deontik (yukumluluk) celiskisi tespiti — bu korpusun BASKIN celiski tipi.
+"""Deontic (obligation) conflict detection: the dominant conflict type.
 
-OLCULMUS GEREKCE
-----------------
-Sayisal celiski cozumleyicisi (conflict_resolver) dogru calisiyor ama bu
-benchmark icin yanlis birincil mekanizma:
+Why
+---
+The numeric conflict resolver (conflict_resolver) works, but numeric conflicts
+are rare in this kind of benchmark: most conflicting questions are about the
+SCOPE of an obligation, not about "8 hours or 16 hours". Typical example:
 
-    celiskili sorularin yalnizca %0.6'si sayisal celiski
-    gold cevaplarin %81.6'sinda HIC SAYI YOK
+    "Under the OHS Act the employer must carry out a risk assessment ...
+     HOWEVER, the checklist prepared for offices DOES NOT REPLACE this legal
+     obligation."
 
-Gercek celiski tipi yukumluluk KAPSAMI hakkinda:
+So the question is whether the special instrument SUBSTITUTES, COMPLEMENTS
+or NARROWS the general obligation. On the special-collection chunks the
+substitution and exemption cues were measured to be far more discriminative
+than the complementary/specification cues, and more precise than the LLM
+judge's conflict flag at the same recall.
 
-    "6331 sayili Kanun'un 4. maddesi uyarinca isveren risk degerlendirmesi
-     yapmakla yukumludur ... ANCAK ofisler icin hazirlanan kontrol listesi bu
-     yasal yukumlulugun YERINE GECMEMEKTEDIR."
+Resolution rule: deontic protective floor (non-derogation)
+A lower-level instrument (checklist, guideline, sector circular) CANNOT
+SUBSTITUTE or NARROW an obligation established by statute. Therefore:
+  * SUBSTITUTION claim -> the general obligation REMAINS, the special
+    instrument is complementary; the answer must say so + human review
+  * EXEMPTION claim    -> same rule, higher risk
+  * SPECIFICATION      -> no conflict, the special provision details the
+                          general one
 
-Yani soru "8 saat mi 16 saat mi" degil, "ozel arac genel yukumlulugu IKAME
-mi ediyor, TAMAMLIYOR mu, DARALTIYOR mu".
-
-IPUCU AYIRT GUCU (2.001 soru, ozel koleksiyon parcalarinda olculdu)
-    ipucu           celiskili   celiskisiz   precision
-    ikame            %10.9        %1.2         ~0.86
-    muafiyet         %6.4         %2.2         ~0.66
-    tamamlayici      %35.6        %27.2        zayif
-    somutlastirma    %40.1        %30.1        zayif
-
-Karsilastirma: LLM Hakem bayragi precision 0.29 / recall 0.106.
-Ikame ipucu AYNI recall'da 3 kat yuksek precision veriyor.
-
-COZUM KURALI — DEONTIK KORUYUCU TABAN (non-derogation)
-Alt duzey bir duzenleme (kontrol listesi, rehber, sektor tebligi) kanunla
-kurulmus bir yukumlulugu IKAME EDEMEZ veya DARALTAMAZ. Bu nedenle:
-  * IKAME iddiasi tespit edilirse -> genel yukumluluk DEVAM EDER, ozel arac
-    tamamlayicidir; yanit bunu acikca belirtmelidir + insan incelemesi
-  * MUAFIYET iddiasi tespit edilirse -> ayni kural, daha yuksek risk
-  * SOMUTLASTIRMA -> celiski yok, ozel hukum genel hukmu detaylandirir
+Cue patterns and texts come from the profile lexicon namespace "deontic".
+Patterns are matched against normalized (lowercased, folded) text.
 """
 from __future__ import annotations
 
@@ -41,151 +34,151 @@ import logging
 import re
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 
-from src.verification.numeric_grounding import _normalize
+from src.profile import Profile, get_profile
+from src.verification.numeric_grounding import normalize_text
 
 logger = logging.getLogger(__name__)
 
 
-class DeontikIliski(str, Enum):
-    IKAME = "ikame"                    # ozel arac genel yukumlulugun yerine geciyor
-    MUAFIYET = "muafiyet"              # ozel duzenleme yukumlulukten muaf tutuyor
-    TAMAMLAYICI = "tamamlayici"        # ozel arac genel yukumlulugu tamamliyor
-    SOMUTLASTIRMA = "somutlastirma"    # ozel hukum genel hukmu detaylandiriyor
-    YOK = "yok"
+class DeonticRelation(str, Enum):
+    SUBSTITUTION = "substitution"      # special instrument replaces the general obligation
+    EXEMPTION = "exemption"            # special provision exempts from the obligation
+    COMPLEMENTARY = "complementary"    # special instrument complements the obligation
+    SPECIFICATION = "specification"    # special provision details the general one
+    NONE = "none"
 
 
-# Ipucu kaliplari. Ayirt gucu olculmus olanlar once denenir (ikame > muafiyet).
-IKAME_KALIP = re.compile(
-    r"yerine\s+gec|yerini\s+al|ikame\s+ed|yerine\s+kullanil|"
-    r"yeterli\s+sayil(ir|maktadir)|gerek\s+kalmaz",
-)
-MUAFIYET_KALIP = re.compile(
-    r"\bmuaf\b|gerek\s+yoktur|gerekmez|zorunlu\s+degil|"
-    r"istisna\s+tut|kapsam\s+disi|haric\s+tutul",
-)
-TAMAMLAYICI_KALIP = re.compile(
-    r"tamamlay|ek\s+olarak|ilave\s+olarak|birlikte\s+uygulan|yaninda\s+ayrica",
-)
-SOMUTLASTIRMA_KALIP = re.compile(
-    r"uyarinca|dogrultusunda|esas\s+alin|ayrintil|belirlenen\s+sekilde|"
-    r"ozel\s+olarak\s+duzenl",
-)
-YUKUMLULUK_KALIP = re.compile(
-    r"yukumlu|zorunlu|sarttir|gerekir|gereklidir|malidir|melidir|"
-    r"mecburi|yapmak\s+zorunda",
-)
-# Yukumlulugun bir KANUN kaynakli olup olmadigi: koruyucu taban yalnizca
-# kanunla kurulmus yukumluluklerde devreye girer.
-KANUN_KALIP = re.compile(r"\d{4}\s*sayili|kanun|yonetmelik|teblig")
+@dataclass(frozen=True)
+class _DeonticLexicon:
+    substitution: re.Pattern
+    exemption: re.Pattern
+    obligation: re.Pattern
+    statute_source: re.Pattern
+    negation: re.Pattern
+    relation_labels: dict[str, str]
+    texts: dict[str, str]
 
-# Olumsuzlama: "yerine GECMEZ" ifadesi bir IKAME IDDIASI DEGIL, tam tersine
-# ikamenin reddidir. Bu ayrim kritik: metin zaten dogru kurali soyluyorsa
-# celiski yoktur, sistem bunu aktarmalidir.
-OLUMSUZ_KALIP = re.compile(
-    r"yerine\s+gecm(ez|ey|em)|yerini\s+alm(az|ay|am)|ikame\s+etm(ez|ey|em)|"
-    r"yeterli\s+say(ilmaz|ilamaz)|gecerli\s+degil",
-)
+
+@lru_cache(maxsize=None)
+def _compile(profile: Profile) -> _DeonticLexicon:
+    lex = profile.lexicon("deontic")
+    p = lex["patterns"]
+    return _DeonticLexicon(
+        # Cues with measured discriminative power are tried first
+        # (substitution > exemption).
+        substitution=re.compile(p["substitution"]),
+        exemption=re.compile(p["exemption"]),
+        obligation=re.compile(p["obligation"]),
+        # Whether the obligation stems from a STATUTE: the protective floor
+        # only applies to obligations established by statute.
+        statute_source=re.compile(p["statute_source"]),
+        # Negation: "does NOT replace" is not a substitution claim but its
+        # rejection. If the text already states the correct rule there is no
+        # conflict; the system only has to convey it.
+        negation=re.compile(p["negation"]),
+        relation_labels=lex.get("labels", {}).get("relations", {}),
+        texts=lex["texts"],
+    )
+
+
+def _lexicon() -> _DeonticLexicon:
+    return _compile(get_profile())
+
+
+def relation_label(relation: DeonticRelation) -> str:
+    """Display label of a deontic relation (falls back to the enum value)."""
+    return _lexicon().relation_labels.get(relation.value, relation.value)
 
 
 @dataclass
-class DeontikCeliski:
-    iliski: DeontikIliski
-    ozel_ifade: str            # tespiti tetikleyen ozel-taraf metni
-    genel_yukumluluk: str      # genel tarafta bulunan yukumluluk ifadesi
-    kanun_kaynakli: bool
-    metin_zaten_reddediyor: bool  # metin ikameyi kendisi reddediyor mu
+class DeonticConflict:
+    relation: DeonticRelation
+    special_statement: str        # special-side text that triggered the detection
+    general_obligation: str       # obligation statement found on the general side
+    statute_based: bool
+    already_rejected_by_text: bool  # the text itself rejects the substitution
 
-    def ozet(self) -> str:
-        ek = " (metin ikameyi zaten reddediyor)" if self.metin_zaten_reddediyor else ""
-        return f"{self.iliski.value}{ek}: '{self.ozel_ifade[:110]}'"
+    def summary(self) -> str:
+        texts = _lexicon().texts
+        suffix = texts["already_rejected_suffix"] if self.already_rejected_by_text else ""
+        return texts["summary"].format(
+            relation=relation_label(self.relation),
+            suffix=suffix,
+            statement=self.special_statement[:110],
+        )
 
 
-def _cumleler(metin: str) -> list[str]:
-    return [c.strip() for c in re.split(r"(?<=[.!?;])\s+", metin) if c.strip()]
+def _sentences(text: str) -> list[str]:
+    return [s.strip() for s in re.split(r"(?<=[.!?;])\s+", text) if s.strip()]
 
 
-def _yukumluluk_cumleleri(metinler: list[str]) -> list[str]:
+def _obligation_sentences(texts: list[str]) -> list[str]:
+    obligation = _lexicon().obligation
     out = []
-    for m in metinler:
-        for c in _cumleler(_normalize(m)):
-            if YUKUMLULUK_KALIP.search(c):
-                out.append(c)
+    for t in texts:
+        for s in _sentences(normalize_text(t)):
+            if obligation.search(s):
+                out.append(s)
     return out
 
 
-def tespit_et(
-    genel_metinler: list[str], ozel_metinler: list[str]
-) -> list[DeontikCeliski]:
-    """Ozel taraftaki ikame/muafiyet iddialarini tespit eder.
+def detect(general_texts: list[str], special_texts: list[str]) -> list[DeonticConflict]:
+    """Detect substitution/exemption claims on the special side.
 
-    Yon kasitli olarak tek yonlu: risk, ALT duzey bir duzenlemenin ust duzey
-    bir yukumlulugu zayiflatmasidir. Tersi (genel hukmun ozel hukmu ikame
-    etmesi) normatif olarak sorun degildir.
+    The direction is deliberately one-way: the risk is a LOWER-level
+    instrument weakening a HIGHER-level obligation. The reverse (a general
+    provision replacing a special one) is not a normative problem.
     """
-    genel_yuk = _yukumluluk_cumleleri(genel_metinler)
-    if not genel_yuk:
+    lex = _lexicon()
+    general_obligations = _obligation_sentences(general_texts)
+    if not general_obligations:
         return []
-    kanun_kaynakli = any(KANUN_KALIP.search(c) for c in genel_yuk)
+    statute_based = any(lex.statute_source.search(s) for s in general_obligations)
 
-    bulunan: list[DeontikCeliski] = []
-    gorulen: set[str] = set()
-    for m in ozel_metinler:
-        for c in _cumleler(_normalize(m)):
-            reddediyor = bool(OLUMSUZ_KALIP.search(c))
-            iliski = DeontikIliski.YOK
-            if IKAME_KALIP.search(c):
-                iliski = DeontikIliski.IKAME
-            elif MUAFIYET_KALIP.search(c):
-                iliski = DeontikIliski.MUAFIYET
-            if iliski is DeontikIliski.YOK:
+    found: list[DeonticConflict] = []
+    seen: set[str] = set()
+    for t in special_texts:
+        for s in _sentences(normalize_text(t)):
+            rejected = bool(lex.negation.search(s))
+            relation = DeonticRelation.NONE
+            if lex.substitution.search(s):
+                relation = DeonticRelation.SUBSTITUTION
+            elif lex.exemption.search(s):
+                relation = DeonticRelation.EXEMPTION
+            if relation is DeonticRelation.NONE:
                 continue
-            imza = c[:80]
-            if imza in gorulen:
+            signature = s[:80]
+            if signature in seen:
                 continue
-            gorulen.add(imza)
-            bulunan.append(
-                DeontikCeliski(
-                    iliski=iliski,
-                    ozel_ifade=c,
-                    genel_yukumluluk=genel_yuk[0][:200],
-                    kanun_kaynakli=kanun_kaynakli,
-                    metin_zaten_reddediyor=reddediyor,
+            seen.add(signature)
+            found.append(
+                DeonticConflict(
+                    relation=relation,
+                    special_statement=s,
+                    general_obligation=general_obligations[0][:200],
+                    statute_based=statute_based,
+                    already_rejected_by_text=rejected,
                 )
             )
-    return bulunan
+    return found
 
 
-def coz(celiski: DeontikCeliski) -> tuple[str, str, bool]:
-    """Deontik celiskiyi cozer.
+def resolve(conflict: DeonticConflict) -> tuple[str, str, bool]:
+    """Resolve a deontic conflict.
 
     Returns:
-        (uygulanan, gerekce, insan_incelemesi_gerekli)
+        (applied_side, rationale, human_review_required)
+        applied_side: "general" | "both"
     """
-    if celiski.metin_zaten_reddediyor:
-        # Ozel metin ikameyi kendisi reddediyor: normatif durum zaten dogru.
-        # Yanit bunu AKTARMALIDIR; bu bir celiski degil, aciklama gerektiren
-        # bir iliskidir.
-        return (
-            "ikisi",
-            "Ozel duzenleme genel yukumlulugun yerine gecmedigini kendisi "
-            "belirtiyor; genel yukumluluk devam eder, ozel arac tamamlayicidir.",
-            False,
-        )
-    if celiski.iliski is DeontikIliski.MUAFIYET:
-        return (
-            "genel",
-            "Ozel duzenleme yukumlulukten muafiyet iddia ediyor. Alt duzey bir "
-            "duzenleme kanunla kurulmus yukumlulugu daraltamaz; genel "
-            "yukumluluk gecerlidir ve durum insan incelemesine isaretlenmistir.",
-            True,
-        )
-    # IKAME
-    return (
-        "genel",
-        "Ozel arac genel yukumlulugun yerine gectigi izlenimi veriyor. "
-        "Deontik koruyucu taban: kanunla kurulmus yukumluluk ikame edilemez; "
-        "genel yukumluluk devam eder, ozel arac tamamlayici sayilir. Durum "
-        "insan incelemesine isaretlenmistir.",
-        True,
-    )
+    texts = _lexicon().texts
+    if conflict.already_rejected_by_text:
+        # The special text itself rejects the substitution: the normative
+        # situation is already correct. The answer must CONVEY it; this is a
+        # relation that needs explaining, not a conflict.
+        return "both", texts["rationale_rejected_by_text"], False
+    if conflict.relation is DeonticRelation.EXEMPTION:
+        return "general", texts["rationale_exemption"], True
+    # SUBSTITUTION
+    return "general", texts["rationale_substitution"], True

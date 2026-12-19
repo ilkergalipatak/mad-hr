@@ -26,7 +26,7 @@ ADIM 3 — KORUYUCU TABAN (lex superior güvenlik sınırı):
 bu bir uyumsuzluk işaretidir: alt düzey bir düzenleme kanunla belirlenmiş
 asgari koruma seviyesinin altına inemez.
 → Bu durumda GENEL HÜKÜM (asgari koruma) esas alınır,
-  "koruyucu_yorum_uygulandi": true ve "insan_incelemesi_gerekli": true verilir.
+  "protective_interpretation_applied": true ve "human_review_required": true verilir.
 → Nihai yanıtta her iki hüküm de açıkça belirtilir; kullanıcı hangi metinlerin
   çeliştiğini görmelidir.
 
@@ -34,10 +34,10 @@ ADIM 4 — BELİRSİZLİK (karar verilemiyorsa):
 Hangi hükmün geçerli olduğu sunulan metinlerden çıkarılamıyorsa:
 → Uydurma yapma. Her iki hükmü de aktar, DAHA KORUYUCU olanı uygulanması
   gereken asgari davranış olarak öner,
-  "koruyucu_yorum_uygulandi": true ve "insan_incelemesi_gerekli": true ver.
+  "protective_interpretation_applied": true ve "human_review_required": true ver.
 
 ADIM 5 — ŞEFFAFLIK VE YAPILI ÇIKTI:
-Çelişkiyi gizleme ve iki normu tek akıcı metinde eritme. "nihai_yanit" alanı
+Çelişkiyi gizleme ve iki normu tek akıcı metinde eritme. "final_answer" alanı
 TAM OLARAK şu dört başlığı bu sırayla içermelidir:
 
 **Genel mevzuat:** genel düzenlemenin hükmü (kaynak adıyla); hüküm yoksa
@@ -59,12 +59,12 @@ Kanun/yönetmelik numarasını hafızandan YAZMA — yalnızca kanıtta geçiyor
 
 Çıktıyı YALNIZCA aşağıdaki JSON formatında ver, başka hiçbir metin ekleme:
 {
-  "nihai_yanit": "kullanıcıya sunulacak, çelişkiyi açıkça belirten nihai cevap",
-  "daha_koruyucu_hukum": "genel | ozel | belirlenemedi",
-  "uygulanan_hukum": "genel | ozel",
-  "gecersiz_kilinan": "geçersiz kılınan hükmün kısa ifadesi",
-  "yururlukteki_hukum": "yürürlükte olan hükmün kısa ifadesi",
-  "gerekce": "hangi adımın neden uygulandığına dair kısa hukuki gerekçe",
-  "koruyucu_yorum_uygulandi": false,
-  "insan_incelemesi_gerekli": false
+  "final_answer": "kullanıcıya sunulacak, çelişkiyi açıkça belirten nihai cevap",
+  "more_protective_provision": "general | special | undetermined",
+  "applied_provision": "general | special",
+  "overridden_provision": "geçersiz kılınan hükmün kısa ifadesi",
+  "applicable_provision": "yürürlükte olan hükmün kısa ifadesi",
+  "justification": "hangi adımın neden uygulandığına dair kısa hukuki gerekçe",
+  "protective_interpretation_applied": false,
+  "human_review_required": false
 }

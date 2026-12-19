@@ -1,50 +1,60 @@
-"""Koleksiyon-spesifik vektor arama + cok-sorgulu fusion + adaptif butce.
+"""Collection-specific vector search, multi-query fusion and adaptive budget.
 
-Veri izolasyonu korunur: Savunucu yalnizca genel koleksiyonun parcalarini,
-Karsit yalnizca ozel koleksiyonun parcalarini gorur. Bir ajan digerinin
-metnini asla okumaz.
+Data isolation is preserved: the advocate sees only chunks of the general
+collection, the opponent only chunks of the special collection. An agent never
+reads the other agent's text.
 
-v2'de eklenenler ve nedenleri (olculmus sorunlara birebir karsilik gelir):
+Design choices:
 
-  1. Cok-sorgulu arama + RRF  -> Router'in urettigi sorgu ham soruyu
-     DEGISTIRMEZ, ona EKLENIR. Olcum: router'i devre disi birakan ablation
-     varyanti tum retrieval metriklerinde tam sistemi geciyordu
-     (nDCG 0.3836 vs 0.3024), yani yeniden yazilan sorgu tek basina
-     kullanildiginda bilgi kaybettiriyordu.
-  2. Cross-encoder rerank     -> context_precision 0.27 (baseline'lar 0.45-0.55).
-     Aday havuzu genis cekilip bu asamada budanir.
-  3. Adaptif butce            -> Sabit 5+5 bolusmesi, sorunun cevabi tek
-     koleksiyonda oldugunda diger 5 parcayi gurultu olarak baglama sokuyordu.
-     Artik toplam butce rerank skoruna gore dagitilir, ancak her koleksiyondan
-     `min_per_collection` parca garanti edilir; boylece celiskili sorularda
-     cift-kanit (dual evidence) yetenegi kaybolmaz.
+  1. Multi-query search + RRF: the router's rewritten query is added to the
+     raw question, it does not replace it. A rewritten query used on its own
+     can lose information present in the original question.
+  2. Cross-encoder rerank: candidates are retrieved generously and pruned at
+     this stage, which improves context precision over bi-encoder scores.
+  3. Adaptive budget: a fixed per-collection split fills the context with
+     noise when the answer lies in a single collection. The total budget is
+     allocated by rerank score, while `min_per_collection` chunks per
+     collection can be guaranteed so that conflict questions keep evidence
+     from both sides.
+  4. Relation-aware slot reservation: under a conflict quota, slots of the
+     special budget are reserved for the best candidates that contain a
+     norm-relation statement (e.g. "does not replace"), which rerankers tend
+     to push down. The pattern comes from the profile lexicon "retrieval".
 """
 from __future__ import annotations
 
 import logging
 import re
+from functools import lru_cache
 
 import chromadb
 
 from config.settings import settings
 from src.llm.embedder import Embedder
+from src.profile import get_profile
 from src.retrieval.reranker import Reranker
 from src.schemas import Chunk, ChunkMetadata, RetrievedChunk
 
 logger = logging.getLogger(__name__)
 
-# Norm iliskisi beyani: ozel aracin genel yukumlulugu ikame etmedigi ifadesi.
-# Turkce ek varyantlari ve 'ı/i' ayrimi icin genis yazilmistir (chunk metni
-# normalize edilmemis haliyle taranir).
-_ILISKI_RE = re.compile(
-    r"yerine\s+ge[çc]m[ei]|yerini\s+alm[aı]|ikame\s+etm[ei]|"
-    r"yeterli\s+say[ıi]lm[aı]|yeterli\s+say[ıi]lam[aı]",
-    re.IGNORECASE,
-)
+ScoredChunk = tuple[RetrievedChunk, float]
+
+
+@lru_cache(maxsize=None)
+def _compile_relation_pattern(pattern: str) -> re.Pattern:
+    return re.compile(pattern, re.IGNORECASE)
+
+
+def norm_relation_pattern() -> re.Pattern:
+    """Regex for norm-relation statements: a special instrument stating that it
+    does not replace a general obligation. Searched on the raw chunk text."""
+    return _compile_relation_pattern(
+        get_profile().lexicon("retrieval")["norm_relation_pattern"]
+    )
 
 
 def _dedup_queries(queries: list[str]) -> list[str]:
-    """Bos ve tekrar eden sorgulari atar, sirayi korur."""
+    """Drop empty and duplicate queries (case-insensitive), keeping order."""
     out: list[str] = []
     seen: set[str] = set()
     for q in queries:
@@ -65,16 +75,16 @@ class Retriever:
         self._embedder = Embedder.get()
 
     # ------------------------------------------------------------------
-    # Temel arama (v1 ile birebir uyumlu)
+    # Basic search
     # ------------------------------------------------------------------
 
     def search(
-        self, query: str, collection_name: str, top_k: int | None = None
+        self, query: str, collection: str, top_k: int | None = None
     ) -> list[RetrievedChunk]:
         top_k = top_k or settings.top_k
-        collection = self._client.get_collection(collection_name)
+        coll = self._client.get_collection(collection)
         qvec = self._embedder.embed_query(query)
-        res = collection.query(query_embeddings=[qvec], n_results=top_k)
+        res = coll.query(query_embeddings=[qvec], n_results=top_k)
 
         out: list[RetrievedChunk] = []
         ids = res["ids"][0]
@@ -83,97 +93,96 @@ class Retriever:
         dists = res["distances"][0]
         for id_, doc, meta, dist in zip(ids, docs, metas, dists):
             chunk = Chunk(id=id_, text=doc, metadata=ChunkMetadata.from_chroma(meta))
-            # cosine uzakligi -> benzerlik skoru
+            # cosine distance -> similarity score
             out.append(RetrievedChunk(chunk=chunk, score=round(1.0 - float(dist), 4)))
         return out
 
-    def search_genel(self, query: str, top_k: int | None = None) -> list[RetrievedChunk]:
-        return self.search(query, settings.collection_genel, top_k)
+    def search_general(self, query: str, top_k: int | None = None) -> list[RetrievedChunk]:
+        return self.search(query, settings.collection_general, top_k)
 
-    def search_ozel(self, query: str, top_k: int | None = None) -> list[RetrievedChunk]:
-        return self.search(query, settings.collection_ozel, top_k)
+    def search_special(self, query: str, top_k: int | None = None) -> list[RetrievedChunk]:
+        return self.search(query, settings.collection_special, top_k)
 
     def search_all(self, query: str, top_k: int | None = None) -> list[RetrievedChunk]:
-        """Naive RAG baseline'i icin iki koleksiyonun birlesik sonucu."""
+        """Merged top-k over both collections (naive RAG baseline only)."""
         top_k = top_k or settings.top_k
-        birlesik = self.search_genel(query, top_k) + self.search_ozel(query, top_k)
-        birlesik.sort(key=lambda rc: rc.score, reverse=True)
-        return birlesik[:top_k]
+        merged = self.search_general(query, top_k) + self.search_special(query, top_k)
+        merged.sort(key=lambda rc: rc.score, reverse=True)
+        return merged[:top_k]
 
     # ------------------------------------------------------------------
-    # v2: cok-sorgulu fusion
+    # Multi-query fusion
     # ------------------------------------------------------------------
 
     def search_multi(
         self,
         queries: list[str],
-        collection_name: str,
+        collection: str,
         candidate_k: int | None = None,
     ) -> list[RetrievedChunk]:
-        """Birden fazla sorguyu ayni koleksiyonda arar ve RRF ile birlestirir.
+        """Search several queries in one collection and fuse them with RRF.
 
-        Reciprocal Rank Fusion: skor = sum(1 / (rrf_k + rank)). Farkli
-        sorgularin skor olceklerini normalize etmeye gerek kalmadan siralamalari
-        birlestirir; tek bir kotu yeniden yazilmis sorgunun tum sonucu
-        bozmasini engeller.
+        Reciprocal Rank Fusion: score = sum(1 / (rrf_k + rank)). It merges
+        rankings without normalising the score scales of different queries,
+        so a single poor rewritten query cannot spoil the whole result.
         """
         candidate_k = candidate_k or settings.candidate_k
         queries = _dedup_queries(queries)
         if not queries:
             return []
         if len(queries) == 1:
-            return self.search(queries[0], collection_name, candidate_k)
+            return self.search(queries[0], collection, candidate_k)
 
-        havuz: dict[str, RetrievedChunk] = {}
+        pool: dict[str, RetrievedChunk] = {}
         rrf: dict[str, float] = {}
         for q in queries:
-            sonuc = self.search(q, collection_name, candidate_k)
-            for rank, rc in enumerate(sonuc, start=1):
+            results = self.search(q, collection, candidate_k)
+            for rank, rc in enumerate(results, start=1):
                 cid = rc.chunk.id
-                if cid not in havuz or rc.score > havuz[cid].score:
-                    havuz[cid] = rc
+                if cid not in pool or rc.score > pool[cid].score:
+                    pool[cid] = rc
                 rrf[cid] = rrf.get(cid, 0.0) + 1.0 / (settings.rrf_k + rank)
 
-        sirali = sorted(havuz.values(), key=lambda rc: rrf[rc.chunk.id], reverse=True)
-        return sirali[:candidate_k]
+        ranked = sorted(pool.values(), key=lambda rc: rrf[rc.chunk.id], reverse=True)
+        return ranked[:candidate_k]
 
-    def _rerank(
-        self, query: str, adaylar: list[RetrievedChunk]
-    ) -> list[tuple[RetrievedChunk, float]]:
-        """Adaylari cross-encoder ile puanlar.
+    def _rerank(self, query: str, candidates: list[RetrievedChunk]) -> list[ScoredChunk]:
+        """Score candidates with the cross-encoder.
 
-        Reranker yoksa bi-encoder skoru kullanilir; bu durumda siralama v1
-        davranisina esittir, sessiz bir bozulma olusmaz.
+        Without a reranker the bi-encoder score is used, so the ranking falls
+        back to plain vector search instead of degrading silently.
         """
-        if not adaylar:
+        if not candidates:
             return []
         reranker = Reranker.get()
         if reranker is None:
-            return [(rc, rc.score) for rc in adaylar]
-        skorlar = reranker.score(query, [rc.chunk.text for rc in adaylar])
-        return list(zip(adaylar, skorlar))
+            return [(rc, rc.score) for rc in candidates]
+        scores = reranker.score(query, [rc.chunk.text for rc in candidates])
+        return list(zip(candidates, scores))
 
     def search_dual(
         self,
-        soru: str,
-        genel_queries: list[str] | None = None,
-        ozel_queries: list[str] | None = None,
+        question: str,
+        general_queries: list[str] | None = None,
+        special_queries: list[str] | None = None,
+        min_per_collection: int | None = None,
         candidate_k: int | None = None,
         final_k_total: int | None = None,
-        min_per_collection: int | None = None,
     ) -> tuple[list[RetrievedChunk], list[RetrievedChunk]]:
-        """Iki koleksiyondan adaptif butceli, yeniden siralanmis baglam uretir.
+        """Build reranked context from both collections under an adaptive budget.
 
         Args:
-            soru: Kullanicinin ham sorusu. Rerank skoru HER ZAMAN ham soruya
-                gore hesaplanir; yeniden yazilmis sorgular yalnizca aday
-                toplamak icin kullanilir.
-            genel_queries / ozel_queries: Router'in urettigi ek sorgular.
-                Ham soru bunlara otomatik olarak eklenir.
+            question: The user's raw question. The rerank score is ALWAYS
+                computed against the raw question; rewritten queries are only
+                used to collect candidates.
+            general_queries / special_queries: Extra queries from the router.
+                The raw question is added to them automatically.
+            min_per_collection: Guaranteed chunks per collection (conflict
+                quota); defaults to `settings.min_per_collection`.
 
         Returns:
-            (genel_chunks, ozel_chunks) - her ajanin yalnizca kendi
-            koleksiyonundan olusan baglami.
+            (general_chunks, special_chunks): each agent's context, drawn only
+            from its own collection.
         """
         candidate_k = candidate_k or settings.candidate_k
         final_k_total = final_k_total or settings.final_k_total
@@ -184,131 +193,129 @@ class Retriever:
         )
 
         if settings.use_multi_query:
-            g_qs = _dedup_queries([soru, *(genel_queries or [])])
-            o_qs = _dedup_queries([soru, *(ozel_queries or [])])
+            g_qs = _dedup_queries([question, *(general_queries or [])])
+            s_qs = _dedup_queries([question, *(special_queries or [])])
         else:
-            g_qs = _dedup_queries(genel_queries or [soru])
-            o_qs = _dedup_queries(ozel_queries or [soru])
+            g_qs = _dedup_queries(general_queries or [question])
+            s_qs = _dedup_queries(special_queries or [question])
 
-        genel_adaylar = self.search_multi(g_qs, settings.collection_genel, candidate_k)
-        ozel_adaylar = self.search_multi(o_qs, settings.collection_ozel, candidate_k)
+        general_candidates = self.search_multi(g_qs, settings.collection_general, candidate_k)
+        special_candidates = self.search_multi(s_qs, settings.collection_special, candidate_k)
 
-        genel_skor = self._rerank(soru, genel_adaylar)
-        ozel_skor = self._rerank(soru, ozel_adaylar)
+        general_scored = self._rerank(question, general_candidates)
+        special_scored = self._rerank(question, special_candidates)
 
-        genel_skor.sort(key=lambda t: t[1], reverse=True)
-        ozel_skor.sort(key=lambda t: t[1], reverse=True)
+        general_scored.sort(key=lambda t: t[1], reverse=True)
+        special_scored.sort(key=lambda t: t[1], reverse=True)
 
-        n_genel, n_ozel = self._allocate_budget(
-            [s for _, s in genel_skor],
-            [s for _, s in ozel_skor],
+        n_general, n_special = self._allocate_budget(
+            [s for _, s in general_scored],
+            [s for _, s in special_scored],
             final_k_total,
             min_per_collection,
         )
 
-        # Rerank skorunu chunk'a yaziyoruz. Iki nedenle onemli:
-        #  * Ajanlarin baglami zaten koleksiyona gore ayri, ama raporlamada
-        #    (baglam_kaynaklari) parcalar tek listeye yazildigi icin sirasiz
-        #    "genel...ozel..." dizilimi Hit@4/MRR gibi siralama metriklerini
-        #    yapay olarak dusuruyordu; artik global skor sirasi kurulabilir.
-        #  * Hakem'e sunulan kanit blogu en guclu parcalardan baslar.
-        # Iliski-farkindalikli yer ayirma: celiski kotasi devredeyse
-        # (min_per_collection > 0) ozel butcede N yeri, norm iliskisi beyani
-        # tasiyan en yuksek skorlu adaylara ayir. Gerekce olculmus: rerank bu
-        # ust-beyanlari geriye itiyor (iliski getirme 0.2846 -> 0.2584).
+        # Relation-aware reservation: only when the conflict quota is active
+        # (min_per_collection > 0), reserve N slots of the special budget for
+        # the best candidates carrying a norm-relation statement.
         if min_per_collection > 0 and settings.relation_aware_slots > 0:
-            ozel_skor = self._iliski_yeri_ayir(
-                ozel_skor, n_ozel, settings.relation_aware_slots
+            special_scored = self._reserve_relation_slots(
+                special_scored, n_special, settings.relation_aware_slots
             )
 
-        genel_final = [
+        # The rerank score is written back to the chunk so that a single
+        # globally ordered list can be built for reporting, and so that the
+        # judge's evidence block starts with the strongest chunks.
+        general_final = [
             rc.model_copy(update={"score": round(float(s), 4)})
-            for rc, s in genel_skor[:n_genel]
+            for rc, s in general_scored[:n_general]
         ]
-        ozel_final = [
+        special_final = [
             rc.model_copy(update={"score": round(float(s), 4)})
-            for rc, s in ozel_skor[:n_ozel]
+            for rc, s in special_scored[:n_special]
         ]
         logger.debug(
-            "search_dual butce dagitimi: genel=%d ozel=%d (aday %d/%d)",
-            len(genel_final),
-            len(ozel_final),
-            len(genel_adaylar),
-            len(ozel_adaylar),
+            "search_dual budget: general=%d special=%d (candidates %d/%d)",
+            len(general_final),
+            len(special_final),
+            len(general_candidates),
+            len(special_candidates),
         )
-        return genel_final, ozel_final
+        return general_final, special_final
 
     @staticmethod
-    def _iliski_yeri_ayir(
-        skorlu: list[tuple[RetrievedChunk, float]],
-        n_secilecek: int,
-        yer_sayisi: int,
-    ) -> list[tuple[RetrievedChunk, float]]:
-        """Iliski ifadesi tasiyan adaylari ilk `n_secilecek` icine tasir.
+    def _reserve_relation_slots(
+        scored: list[ScoredChunk],
+        n_selected: int,
+        n_slots: int,
+    ) -> list[ScoredChunk]:
+        """Move candidates with a norm-relation statement into the first `n_selected`.
 
-        Yalnizca SIRALAMAYI degistirir; aday havuzuna yeni parca eklemez ve
-        butceyi buyutmez. Boyle bir aday yoksa liste degismez.
+        Only the ORDER changes: no chunk is added to the candidate pool and the
+        budget does not grow. If there is no such candidate, the list is
+        returned unchanged.
         """
-        if n_secilecek <= 0 or not skorlu:
-            return skorlu
+        if n_selected <= 0 or not scored:
+            return scored
 
-        secili = skorlu[:n_secilecek]
-        kalan = skorlu[n_secilecek:]
-        if any(_ILISKI_RE.search(rc.chunk.text or "") for rc, _ in secili):
-            return skorlu  # zaten iliski ifadesi var
+        pattern = norm_relation_pattern()
+        selected = scored[:n_selected]
+        rest = scored[n_selected:]
+        if any(pattern.search(rc.chunk.text or "") for rc, _ in selected):
+            return scored  # a relation statement is already selected
 
-        adaylar = [
-            (i, t) for i, t in enumerate(kalan)
-            if _ILISKI_RE.search(t[0].chunk.text or "")
+        matches = [
+            (i, t) for i, t in enumerate(rest)
+            if pattern.search(t[0].chunk.text or "")
         ]
-        if not adaylar:
-            return skorlu
+        if not matches:
+            return scored
 
-        yeni_secili = list(secili)
-        yerinden_cikanlar: list[tuple[RetrievedChunk, float]] = []
-        secilen_adaylar = [t for _, t in adaylar[:yer_sayisi]]
-        for aday in secilen_adaylar:
-            if not yeni_secili:
+        new_selected = list(selected)
+        displaced: list[ScoredChunk] = []
+        promoted = [t for _, t in matches[:n_slots]]
+        for candidate in promoted:
+            if not new_selected:
                 break
-            # En zayif yeri iliski adayina ver; cikan parca havuzda kalir
-            # (toplam aday sayisi korunur).
-            yerinden_cikanlar.append(yeni_secili[-1])
-            yeni_secili[-1] = aday
+            # Give the weakest slot to the relation candidate; the displaced
+            # chunk stays in the pool (total candidate count is preserved).
+            displaced.append(new_selected[-1])
+            new_selected[-1] = candidate
 
-        kullanilan = {id(t) for t in secilen_adaylar}
-        yeni_kalan = [t for t in kalan if id(t) not in kullanilan]
-        return yeni_secili + yerinden_cikanlar + yeni_kalan
+        used = {id(t) for t in promoted}
+        new_rest = [t for t in rest if id(t) not in used]
+        return new_selected + displaced + new_rest
 
     @staticmethod
     def _allocate_budget(
-        genel_skorlar: list[float],
-        ozel_skorlar: list[float],
-        toplam: int,
+        general_scores: list[float],
+        special_scores: list[float],
+        total: int,
         minimum: int,
     ) -> tuple[int, int]:
-        """Toplam baglam butcesini iki koleksiyon arasinda skora gore dagitir.
+        """Split the total context budget between the two collections by score.
 
-        Once her tarafa `minimum` kadar yer ayrilir (mevcut aday sayisi kadar),
-        kalan butce ise en yuksek skorlu adaylar hangi taraftaysa oraya gider.
-        Bu, celiskili sorularda cift-kanit garantisini korurken celiskisiz
-        sorularda gereksiz parca sayisini dusurur.
+        Each side first gets `minimum` slots (capped by its candidate count);
+        the remaining budget goes to whichever side holds the next-highest
+        score. This keeps dual evidence for conflict questions while avoiding
+        unnecessary chunks for questions without a conflict.
         """
-        n_g = min(minimum, len(genel_skorlar))
-        n_o = min(minimum, len(ozel_skorlar))
-        kalan = max(0, toplam - n_g - n_o)
+        n_g = min(minimum, len(general_scores))
+        n_s = min(minimum, len(special_scores))
+        remaining = max(0, total - n_g - n_s)
 
-        while kalan > 0:
-            g_var = n_g < len(genel_skorlar)
-            o_var = n_o < len(ozel_skorlar)
-            if not g_var and not o_var:
+        while remaining > 0:
+            g_left = n_g < len(general_scores)
+            s_left = n_s < len(special_scores)
+            if not g_left and not s_left:
                 break
-            if g_var and not o_var:
+            if g_left and not s_left:
                 n_g += 1
-            elif o_var and not g_var:
-                n_o += 1
-            elif genel_skorlar[n_g] >= ozel_skorlar[n_o]:
+            elif s_left and not g_left:
+                n_s += 1
+            elif general_scores[n_g] >= special_scores[n_s]:
                 n_g += 1
             else:
-                n_o += 1
-            kalan -= 1
-        return n_g, n_o
+                n_s += 1
+            remaining -= 1
+        return n_g, n_s

@@ -9,8 +9,7 @@ __pycache__/
 # Corpus documents and generated indices are not versioned
 data/raw/**/*
 !data/raw/**/.gitkeep
-!data/raw/genel_mevzuat/
-!data/raw/ozel_esaslar/
+!data/raw/general/
+!data/raw/special/
 data/chroma/
 data/processed/*
-!data/processed/direction_table.json

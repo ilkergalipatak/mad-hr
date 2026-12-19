@@ -1,0 +1,21 @@
+{
+  "language": "en",
+  "description": "Generic English template for legal corpora with a general and a special collection. Adapt prompts and lexicon files to your domain.",
+  "texts": {
+    "user_question": "USER QUESTION:\n{question}",
+    "no_context": "(No relevant provision found.)",
+    "context_item": "[{index}] ({ref})\n{text}",
+    "side_block": "=== {label} ({description}) ===\nDraft answer:\n{draft}\n\nConcrete claims:\n{claims}\n\nSource files: {sources}\n",
+    "not_specified": "(not specified)",
+    "advocate_label": "ADVOCATE",
+    "advocate_description": "general legislation: laws and general regulations",
+    "opponent_label": "OPPONENT",
+    "opponent_description": "special provisions: sector or hazard specific rules",
+    "general_tag": "GENERAL",
+    "special_tag": "SPECIAL",
+    "evidence_header": "=== RAW EVIDENCE OF THE {tag} SIDE ===\n",
+    "evidence_item": "[{tag}-{index}] ({ref})\n{text}",
+    "detected_conflicts_header": "\n\nDETECTED CONFLICTS:\n",
+    "gate_only_instruction": "The router gate reported that the GENERAL and SPECIAL provisions affect each other for this question; no concrete conflict point could be extracted. Compare the two provisions on the same topic, determine the norm relation between them (lex specialis, protective floor, silence or joint application) and state the applicable provision."
+  }
+}

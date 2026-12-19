@@ -1,0 +1,26 @@
+{
+  "labels": {
+    "rules": {
+      "lex_specialis": "lex_specialis",
+      "protective_floor": "protective_floor",
+      "escalation": "escalation",
+      "equal_provision": "equal_provision"
+    },
+    "sides": {
+      "general": "general",
+      "special": "special",
+      "both": "both"
+    }
+  },
+  "texts": {
+    "report_title": "STRUCTURED CONFLICT ANALYSIS (deterministic pre-detection):",
+    "conflict_summary": "{topic}: general={general_value} {general_unit} ({general_qualifier}) vs special={special_value} {special_unit} ({special_qualifier})",
+    "numeric_line": "[{rule}/{layer}] {summary} -> applied: {applied} | {rationale}",
+    "deontic_line": "[deontic/{relation}] {summary} -> applied: {applied} | {rationale}",
+    "rationale_escalation": "{rationale} Because it could not be determined which provision is more protective, both provisions are presented and human review is flagged.",
+    "rationale_equal": "Same level of protection; the more specific special provision applies.",
+    "rationale_special_more_protective": "The special provision is more protective and more specific. {rationale}",
+    "rationale_protective_floor": "The special provision falls below the mandatory minimum protection of the general legislation. {rationale} The protective floor applies; the inconsistency is flagged for human review.",
+    "rationale_special_less_protective": "The special provision applies because it is more specific, but the general provision is more protective. {rationale} Flagged because the level of protection is lowered."
+  }
+}

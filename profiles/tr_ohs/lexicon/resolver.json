@@ -1,0 +1,26 @@
+{
+  "labels": {
+    "rules": {
+      "lex_specialis": "lex_specialis",
+      "protective_floor": "koruyucu_taban",
+      "escalation": "eskalasyon",
+      "equal_provision": "esit_hukum"
+    },
+    "sides": {
+      "general": "genel",
+      "special": "ozel",
+      "both": "ikisi"
+    }
+  },
+  "texts": {
+    "report_title": "YAPILI ÇELİŞKİ ANALİZİ (deterministik ön tespit):",
+    "conflict_summary": "{topic}: genel={general_value} {general_unit} ({general_qualifier}) vs ozel={special_value} {special_unit} ({special_qualifier})",
+    "numeric_line": "[{rule}/{layer}] {summary} -> uygulanan: {applied} | {rationale}",
+    "deontic_line": "[deontik/{relation}] {summary} -> uygulanan: {applied} | {rationale}",
+    "rationale_escalation": "{rationale} Hangi hukmun daha koruyucu oldugu belirlenemedigi icin iki hukum de sunuldu ve insan incelemesi isaretlendi.",
+    "rationale_equal": "Koruma duzeyi ayni; daha spesifik olan ozel hukum uygulandi.",
+    "rationale_special_more_protective": "Ozel hukum daha koruyucu ve daha spesifik. {rationale}",
+    "rationale_protective_floor": "Ozel hukum, genel mevzuatin emredici asgari korumasinin altina iniyor. {rationale} Koruyucu taban uygulandi; uyumsuzluk insan incelemesine isaretlendi.",
+    "rationale_special_less_protective": "Ozel hukum daha spesifik oldugu icin uygulandi, ancak genel hukum daha koruyucu. {rationale} Koruma duzeyi dustugu icin isaretlendi."
+  }
+}

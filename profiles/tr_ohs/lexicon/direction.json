@@ -1,0 +1,23 @@
+{
+  "reference_directions": {
+    "training": "amount",
+    "periodic_inspection": "period",
+    "health_surveillance": "period",
+    "working_time": "limit",
+    "rest": "amount",
+    "noise": "limit",
+    "vibration": "limit",
+    "dust_chemical": "limit",
+    "lighting": "amount",
+    "ventilation": "amount",
+    "work_at_height": "amount",
+    "ppe": "amount",
+    "emergency": "amount",
+    "first_aid": "amount",
+    "risk_assessment": "period",
+    "certification": "amount",
+    "ohs_specialist": "amount",
+    "storage": "undetermined",
+    "electrical": "undetermined"
+  }
+}

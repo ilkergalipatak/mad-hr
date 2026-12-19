@@ -1,0 +1,180 @@
+{
+  "min_evidence": 5,
+  "ratio_threshold": 2.0,
+  "window": 90,
+  "directions": {
+    "noise|db": "limit",
+    "electrical|metre": "limit",
+    "first_aid|m2": "undetermined",
+    "ohs_specialist|m2": "undetermined",
+    "noise|day": "amount",
+    "noise|month": "amount",
+    "noise|times": "amount",
+    "health_surveillance|cm": "amount",
+    "dust_chemical|year": "amount",
+    "training|metre": "undetermined",
+    "working_time|metre": "undetermined",
+    "dust_chemical|metre": "undetermined",
+    "training|year": "undetermined",
+    "rest|minute": "undetermined",
+    "rest|times": "undetermined",
+    "rest|hour": "amount",
+    "certification|month": "undetermined",
+    "certification|db": "undetermined",
+    "certification|year": "undetermined",
+    "health_surveillance|year": "undetermined",
+    "lighting|cm": "undetermined",
+    "dust_chemical|month": "undetermined",
+    "health_surveillance|month": "undetermined",
+    "dust_chemical|person": "undetermined",
+    "risk_assessment|year": "undetermined",
+    "risk_assessment|person": "undetermined",
+    "work_at_height|metre": "undetermined",
+    "certification|cm": "undetermined",
+    "ohs_specialist|minute": "undetermined",
+    "training|times": "undetermined",
+    "training|hour": "amount",
+    "storage|litre": "limit",
+    "dust_chemical|minute": "undetermined",
+    "storage|hour": "undetermined",
+    "storage|metre": "amount",
+    "lighting|metre": "undetermined",
+    "vibration|metre": "limit",
+    "noise|year": "undetermined",
+    "periodic_inspection|month": "period",
+    "periodic_inspection|hour": "undetermined",
+    "noise|hour": "undetermined",
+    "vibration|db": "undetermined",
+    "work_at_height|year": "undetermined",
+    "working_time|hour": "undetermined",
+    "storage|cm": "undetermined",
+    "emergency|metre": "undetermined",
+    "first_aid|metre": "undetermined",
+    "work_at_height|mm": "undetermined",
+    "work_at_height|degree": "undetermined",
+    "dust_chemical|hour": "undetermined",
+    "ppe|hour": "undetermined",
+    "vibration|hour": "undetermined",
+    "noise|metre": "undetermined",
+    "work_at_height|hour": "undetermined",
+    "work_at_height|db": "undetermined",
+    "working_time|day": "undetermined",
+    "working_time|month": "undetermined",
+    "ppe|month": "undetermined",
+    "electrical|year": "undetermined",
+    "lighting|lux": "undetermined",
+    "dust_chemical|cm": "undetermined",
+    "work_at_height|kg": "amount",
+    "ppe|kg": "undetermined",
+    "work_at_height|cm": "amount",
+    "certification|kg": "undetermined",
+    "first_aid|hour": "amount",
+    "certification|hour": "amount",
+    "training|person": "limit",
+    "work_at_height|month": "undetermined",
+    "emergency|month": "period",
+    "ppe|metre": "undetermined",
+    "ventilation|metre": "undetermined",
+    "emergency|minute": "undetermined",
+    "storage|minute": "undetermined",
+    "dust_chemical|mm": "undetermined",
+    "health_surveillance|metre": "undetermined"
+  },
+  "counts": {
+    "noise": {
+      "min": 0,
+      "max": 2,
+      "period": 0
+    },
+    "electrical": {
+      "min": 1,
+      "max": 0,
+      "period": 0
+    },
+    "first_aid": {
+      "min": 5,
+      "max": 0,
+      "period": 0
+    },
+    "ohs_specialist": {
+      "min": 2,
+      "max": 0,
+      "period": 0
+    },
+    "health_surveillance": {
+      "min": 0,
+      "max": 1,
+      "period": 0
+    },
+    "dust_chemical": {
+      "min": 1,
+      "max": 0,
+      "period": 0
+    },
+    "training": {
+      "min": 0,
+      "max": 6,
+      "period": 0
+    },
+    "working_time": {
+      "min": 1,
+      "max": 0,
+      "period": 0
+    },
+    "rest": {
+      "min": 6,
+      "max": 0,
+      "period": 0
+    },
+    "certification": {
+      "min": 5,
+      "max": 0,
+      "period": 0
+    },
+    "lighting": {
+      "min": 2,
+      "max": 0,
+      "period": 0
+    },
+    "risk_assessment": {
+      "min": 1,
+      "max": 0,
+      "period": 0
+    },
+    "work_at_height": {
+      "min": 0,
+      "max": 0,
+      "period": 1
+    },
+    "storage": {
+      "min": 1,
+      "max": 0,
+      "period": 0
+    },
+    "vibration": {
+      "min": 0,
+      "max": 3,
+      "period": 0
+    },
+    "periodic_inspection": {
+      "min": 1,
+      "max": 0,
+      "period": 0
+    },
+    "emergency": {
+      "min": 1,
+      "max": 0,
+      "period": 0
+    },
+    "ppe": {
+      "min": 0,
+      "max": 1,
+      "period": 0
+    },
+    "ventilation": {
+      "min": 4,
+      "max": 5,
+      "period": 0
+    }
+  }
+}

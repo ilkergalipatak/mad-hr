@@ -1,0 +1,25 @@
+{
+  "patterns": {
+    "substitution": "replace|in\\s+place\\s+of|substitut|instead\\s+of|deemed\\s+sufficient|no\\s+need\\s+for",
+    "exemption": "\\bexempt|not\\s+required|need\\s+not|not\\s+mandatory|excluded\\s+from|outside\\s+the\\s+scope|does\\s+not\\s+apply",
+    "obligation": "shall|must|obliged|required|mandatory|obligat|is\\s+to\\s+be|are\\s+to\\s+be",
+    "statute_source": "act\\s+no|\\bact\\b|\\blaw\\b|regulation|directive",
+    "negation": "(?:does|do|shall|will|may)\\s+not\\s+replace|not\\s+a\\s+substitute|(?:does|do|shall)\\s+not\\s+substitute|not\\s+(?:be\\s+)?deemed\\s+sufficient|not\\s+valid"
+  },
+  "labels": {
+    "relations": {
+      "substitution": "substitution",
+      "exemption": "exemption",
+      "complementary": "complementary",
+      "specification": "specification",
+      "none": "none"
+    }
+  },
+  "texts": {
+    "summary": "{relation}{suffix}: '{statement}'",
+    "already_rejected_suffix": " (the text itself rejects the substitution)",
+    "rationale_rejected_by_text": "The special provision itself states that it does not replace the general obligation; the general obligation remains and the special instrument is complementary.",
+    "rationale_exemption": "The special provision claims an exemption from the obligation. A lower-level instrument cannot narrow an obligation established by statute; the general obligation applies and the case is flagged for human review.",
+    "rationale_substitution": "The special instrument suggests that it replaces the general obligation. Deontic protective floor: an obligation established by statute cannot be substituted; the general obligation remains and the special instrument is complementary. The case is flagged for human review."
+  }
+}

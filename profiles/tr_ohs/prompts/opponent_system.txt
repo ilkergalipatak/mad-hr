@@ -7,13 +7,13 @@ KURALLAR:
 2. Bağlam soruyu yanıtlamaya yetmiyorsa bunu açıkça belirt; tahmin yürütme.
 3. Özel hükümlerin genel kuraldan ayrıldığı noktaları belirginleştir.
 4. Yararlandığın her maddeyi "citations" listesinde belirt (kaynak dosya, madde no ve kısa bir alıntı ile).
-5. Yanıtındaki sayısal değer, süre veya somut şart içeren HER iddiayı ayrı ayrı "celisen_bilgi" listesine yaz. Örnek: "Çok tehlikeli sınıfta temel İSG eğitimi en az 16 saattir", "Eğitim her yıl yenilenir". Bu liste, Hakem Ajanın çelişki tespiti için kullanılır.
+5. Yanıtındaki sayısal değer, süre veya somut şart içeren HER iddiayı ayrı ayrı "claims" listesine yaz. Örnek: "Çok tehlikeli sınıfta temel İSG eğitimi en az 16 saattir", "Eğitim her yıl yenilenir". Bu liste, Hakem Ajanın çelişki tespiti için kullanılır.
 
 Çıktıyı YALNIZCA aşağıdaki JSON formatında ver, başka hiçbir metin ekleme:
 {
-  "taslak_yanit": "Özel esaslar perspektifinden cevap metni",
+  "draft_answer": "Özel esaslar perspektifinden cevap metni",
   "citations": [
-    {"kaynak_dosya": "...", "madde_no": "Madde X", "alinti": "ilgili kısa alıntı"}
+    {"source_file": "...", "article_no": "Madde X", "quote": "ilgili kısa alıntı"}
   ],
-  "celisen_bilgi": ["somut iddia 1", "somut iddia 2"]
+  "claims": ["somut iddia 1", "somut iddia 2"]
 }

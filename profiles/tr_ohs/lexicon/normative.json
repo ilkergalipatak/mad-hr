@@ -1,0 +1,275 @@
+{
+  "topics": {
+    "emergency": [
+      "acil durum",
+      "tatbikat",
+      "tahliye",
+      "yangin",
+      "sondurme",
+      "alarm"
+    ],
+    "lighting": [
+      "aydinlatma",
+      "aydinlik duzeyi",
+      "lux"
+    ],
+    "certification": [
+      "belge",
+      "sertifika",
+      "yeterlilik",
+      "ehliyet"
+    ],
+    "working_time": [
+      "calisma suresi",
+      "gunluk calisma",
+      "haftalik calisma",
+      "fazla calisma",
+      "vardiya"
+    ],
+    "storage": [
+      "depolama",
+      "depo",
+      "stoklama",
+      "istifleme"
+    ],
+    "rest": [
+      "dinlenme",
+      "ara dinlenmesi",
+      "mola"
+    ],
+    "training": [
+      "egitim",
+      "egitimi",
+      "kurs",
+      "tazeleme",
+      "bilgilendirme"
+    ],
+    "electrical": [
+      "elektrik",
+      "topraklama",
+      "gerilim",
+      "izolasyon"
+    ],
+    "noise": [
+      "gurultu",
+      "ses basinci",
+      "maruziyet eylem degeri",
+      "desibel"
+    ],
+    "ventilation": [
+      "havalandirma",
+      "hava degisim",
+      "hava hizi"
+    ],
+    "first_aid": [
+      "ilkyardim",
+      "ilk yardim",
+      "revir"
+    ],
+    "ohs_specialist": [
+      "is guvenligi uzmani",
+      "isg uzmani",
+      "gorevlendirme suresi"
+    ],
+    "ppe": [
+      "kisisel koruyucu",
+      "kkd",
+      "baret",
+      "eldiven",
+      "maske",
+      "gozluk",
+      "emniyet ayakkabi"
+    ],
+    "periodic_inspection": [
+      "periyodik kontrol",
+      "periyodik muayene",
+      "periyodik bakim",
+      "kontrol periyodu",
+      "muayene periyodu"
+    ],
+    "risk_assessment": [
+      "risk degerlendirme",
+      "risk analizi",
+      "tehlike tanimlama"
+    ],
+    "health_surveillance": [
+      "saglik gozetimi",
+      "saglik muayenesi",
+      "isyeri hekimi muayene",
+      "tetkik",
+      "portor"
+    ],
+    "vibration": [
+      "titresim",
+      "vibrasyon"
+    ],
+    "dust_chemical": [
+      "toz",
+      "kimyasal",
+      "maruziyet siniri",
+      "sinir deger",
+      "esik sinir",
+      "konsantrasyon",
+      "asbest",
+      "silis"
+    ],
+    "work_at_height": [
+      "yuksekte calisma",
+      "korkuluk",
+      "dusme",
+      "platform",
+      "iskele",
+      "emniyet kemeri"
+    ]
+  },
+  "min_qualifiers": [
+    "en az",
+    "asgari",
+    "asgarî",
+    "az olmamak",
+    "alt sinir",
+    "minimum"
+  ],
+  "max_qualifiers": [
+    "en fazla",
+    "en cok",
+    "azami",
+    "azamî",
+    "asmayacak",
+    "asmamak",
+    "gecmeyecek",
+    "gecmemek",
+    "ust sinir",
+    "maksimum",
+    "fazla olmamak"
+  ],
+  "period_markers": [
+    "de bir",
+    "da bir",
+    "te bir",
+    "ta bir",
+    "yilda",
+    "ayda",
+    "haftada",
+    "gunde",
+    "her yil",
+    "her ay",
+    "periyodik"
+  ],
+  "mandatory_markers": [
+    "zorunlu",
+    "mecbur",
+    "sart",
+    "sarttir",
+    "yukumlu",
+    "yukumluluk",
+    "gerekir",
+    "gereklidir",
+    "esastir",
+    "yasaktir",
+    "hukmundedir",
+    "zorundadir",
+    "kaydiyla",
+    "malidir",
+    "melidir",
+    "malari",
+    "meleri",
+    "saglanir",
+    "yapilir",
+    "verilir",
+    "edilir",
+    "alinir",
+    "tutulur",
+    "kullanilir",
+    "uygulanir",
+    "duzenlenir",
+    "belirlenir",
+    "bulundurulur",
+    "olusturulur",
+    "atanir",
+    "gorevlendirilir",
+    "denetlenir",
+    "olculur"
+  ],
+  "advisory_markers": [
+    "tavsiye",
+    "onerilir",
+    "olabilir",
+    "tercihen",
+    "mumkun oldugunca",
+    "onerilmektedir",
+    "iyi uygulama"
+  ],
+  "labels": {
+    "topics": {
+      "emergency": "acil_durum",
+      "lighting": "aydinlatma",
+      "certification": "belgelendirme",
+      "working_time": "calisma_suresi",
+      "storage": "depolama",
+      "rest": "dinlenme",
+      "training": "egitim",
+      "electrical": "elektrik",
+      "noise": "gurultu",
+      "ventilation": "havalandirma",
+      "first_aid": "ilkyardim",
+      "ohs_specialist": "isg_uzmani",
+      "ppe": "kkd",
+      "periodic_inspection": "periyodik_kontrol",
+      "risk_assessment": "risk_degerlendirme",
+      "health_surveillance": "saglik_gozetimi",
+      "vibration": "titresim",
+      "dust_chemical": "toz_kimyasal",
+      "work_at_height": "yuksekte_calisma"
+    },
+    "units": {
+      "hour": "saat",
+      "minute": "dakika",
+      "day": "gun",
+      "week": "hafta",
+      "month": "ay",
+      "year": "yil",
+      "m2": "m2",
+      "m3": "m3",
+      "metre": "metre",
+      "cm": "cm",
+      "mm": "mm",
+      "kg": "kg",
+      "ton": "ton",
+      "litre": "litre",
+      "degree": "derece",
+      "lux": "lux",
+      "db": "db",
+      "person": "kisi",
+      "times": "defa"
+    },
+    "qualifiers": {
+      "min": "en_az",
+      "max": "en_fazla",
+      "period": "periyot",
+      "exact": "tam"
+    },
+    "directions": {
+      "amount": "miktar",
+      "limit": "sinir",
+      "period": "periyot",
+      "undetermined": "belirsiz"
+    },
+    "layers": {
+      "text": "metin",
+      "text_provision": "metin_hukum",
+      "corpus": "korpus",
+      "mixed": "karisik",
+      "undetermined": "belirsiz"
+    }
+  },
+  "texts": {
+    "direction_undetermined": "Koruyuculuk yonu belirlenemedi (metin belirteci yok ve korpustan turetilemedi).",
+    "direction_mismatch": "Iki taraf farkli boyut veriyor (yon_a={direction_a}/{layer_a}, yon_b={direction_b}/{layer_b}); karsilastirma yapilamaz.",
+    "equal_values": "Degerler ayni.",
+    "amount_rationale": "Miktar boyutu: buyuk deger daha koruyucu ({value_a} vs {value_b} {unit}) [yon kaynagi: {layer}].",
+    "smaller_rationale": "{label}: kucuk deger daha koruyucu ({value_a} vs {value_b} {unit}) [yon kaynagi: {layer}].",
+    "limit_label": "Sinir degeri",
+    "period_label": "Kontrol periyodu"
+  }
+}

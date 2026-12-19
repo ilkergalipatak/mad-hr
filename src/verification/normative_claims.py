@@ -1,527 +1,495 @@
-"""Normatif iddia cikarimi — sayidan yukumluluge.
+"""Normative claim extraction: from a number to an obligation.
 
-`numeric_grounding` bir sayinin baglamda VAR olup olmadigini denetler.
-Celiski cozumlemesi icin bu yetmez; sayinin NE HAKKINDA oldugu ve NASIL bir
-yukumluluk kurdugu da gerekir:
+`numeric_grounding` checks whether a number is PRESENT in the context. Conflict
+resolution needs more: what the number is ABOUT and WHAT KIND of obligation it
+sets, e.g.
 
-    "Temel egitim en az 8 saat"      -> konu=egitim, nitelik=en_az, deger=8 saat
-    "Periyodik kontrol yilda bir"    -> konu=periyodik_kontrol, nitelik=periyot
-    "Gurultu maruziyeti 85 dB'yi asmayacak" -> konu=gurultu, nitelik=en_fazla
+    "basic training of at least 8 hours" -> topic=training, qualifier=min, 8 hour
+    "periodic inspection once a year"    -> topic=periodic_inspection, qualifier=period
+    "noise exposure shall not exceed 85 dB" -> topic=noise, qualifier=max
 
-Bu yapili gosterim olmadan iki normun celisip celismedigi guvenilir sekilde
-soylenemez. Olculen sonuc bunu dogruluyor: yalnizca LLM prompt'una dayanan
-celiski tespiti 0.106 recall ve celiskisiz sorularda %17.3 yanlis pozitif
-uretiyordu (results/conflict_detection_summary.csv).
+Without this structured representation one cannot reliably say whether two
+norms conflict; a prompt-only conflict detector had low recall and many false
+alarms on conflict-free questions.
 
-Tasarim ilkesi: BELIRSIZLIK GIZLENMEZ. Konu veya yon belirlenemiyorsa
-"belirsiz" doner ve karar insan incelemesine yonlendirilir.
+Design principle: UNCERTAINTY IS NOT HIDDEN. If the topic or direction cannot
+be determined, "undetermined" is returned and the decision is escalated to
+human review.
+
+Language/domain resources (topic patterns, qualifier markers, modality
+markers, display labels and rationale texts) come from the profile lexicon
+namespace "normative".
 """
 from __future__ import annotations
 
+import json
 import logging
-import re
 from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
 
 from config.settings import settings
+from src.profile import Profile, get_profile
 from src.verification.numeric_grounding import (
-    BIRIMLER,
-    SURE_BIRIMLERI,
-    _normalize,
-    _sayi_coz,
+    DURATION,
+    MEASUREMENT,
+    duration_units,
+    normalize_text,
+    parse_number,
+    quantity_regex,
+    unit_table,
 )
 
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Konu sozlugu: yuzey kalibi -> kanonik konu
+# Protective direction: per topic, is a larger or a smaller value protective?
 # ---------------------------------------------------------------------------
-# Not: Bu tablo alan bilgisidir ve UZMAN DOGRULAMASI gerektirir. Makalede ek
-# olarak verilmeli; hakem "bu esleme nasil kuruldu" diye soracaktir.
-KONU_KALIPLARI: dict[str, tuple[str, ...]] = {
-    "egitim": ("egitim", "egitimi", "kurs", "tazeleme", "bilgilendirme"),
-    "periyodik_kontrol": (
-        "periyodik kontrol", "periyodik muayene", "periyodik bakim",
-        "kontrol periyodu", "muayene periyodu",
-    ),
-    "saglik_gozetimi": (
-        "saglik gozetimi", "saglik muayenesi", "isyeri hekimi muayene",
-        "tetkik", "portor",
-    ),
-    "calisma_suresi": (
-        "calisma suresi", "gunluk calisma", "haftalik calisma", "fazla calisma",
-        "vardiya",
-    ),
-    "dinlenme": ("dinlenme", "ara dinlenmesi", "mola"),
-    "gurultu": ("gurultu", "ses basinci", "maruziyet eylem degeri", "desibel"),
-    "titresim": ("titresim", "vibrasyon"),
-    "toz_kimyasal": (
-        "toz", "kimyasal", "maruziyet siniri", "sinir deger", "esik sinir",
-        "konsantrasyon", "asbest", "silis",
-    ),
-    "aydinlatma": ("aydinlatma", "aydinlik duzeyi", "lux"),
-    "havalandirma": ("havalandirma", "hava degisim", "hava hizi"),
-    "yuksekte_calisma": (
-        "yuksekte calisma", "korkuluk", "dusme", "platform", "iskele",
-        "emniyet kemeri",
-    ),
-    "kkd": (
-        "kisisel koruyucu", "kkd", "baret", "eldiven", "maske", "gozluk",
-        "emniyet ayakkabi",
-    ),
-    "acil_durum": (
-        "acil durum", "tatbikat", "tahliye", "yangin", "sondurme", "alarm",
-    ),
-    "ilkyardim": ("ilkyardim", "ilk yardim", "revir"),
-    "risk_degerlendirme": (
-        "risk degerlendirme", "risk analizi", "tehlike tanimlama",
-    ),
-    "belgelendirme": ("belge", "sertifika", "yeterlilik", "ehliyet"),
-    "isg_uzmani": ("is guvenligi uzmani", "isg uzmani", "gorevlendirme suresi"),
-    "depolama": ("depolama", "depo", "stoklama", "istifleme"),
-    "elektrik": ("elektrik", "topraklama", "gerilim", "izolasyon"),
-}
+# AMOUNT : protection INCREASES with the value (training duration, lighting
+#          level, number of PPE items, guard-rail height, number of drills)
+# LIMIT  : protection INCREASES as the value DECREASES (exposure limit,
+#          working time)
+# PERIOD : interval between two inspections; smaller is more protective
+AMOUNT = "amount"
+LIMIT = "limit"
+PERIOD = "period"
+UNDETERMINED = "undetermined"
 
-# ---------------------------------------------------------------------------
-# Koruyuculuk yonu: konu bazinda "buyuk deger mi koruyucu, kucuk mu?"
-# ---------------------------------------------------------------------------
-# MIKTAR : deger BUYUDUKCE koruma ARTAR (egitim suresi, aydinlatma duzeyi,
-#          KKD sayisi, korkuluk yuksekligi, tatbikat sayisi)
-# SINIR  : deger KUCULDUKCE koruma ARTAR (maruziyet siniri, calisma suresi)
-# PERIYOT: iki kontrol arasi sure; KUCULDUKCE koruma ARTAR (daha sik kontrol)
-MIKTAR = "miktar"
-SINIR = "sinir"
-PERIYOT = "periyot"
-BELIRSIZ = "belirsiz"
+# Qualifiers
+QUAL_MIN = "min"
+QUAL_MAX = "max"
+QUAL_PERIOD = "period"
+QUAL_EXACT = "exact"
 
-KONU_YONU: dict[str, str] = {
-    "egitim": MIKTAR,
-    "periodik_kontrol": PERIYOT,
-    "periyodik_kontrol": PERIYOT,
-    "saglik_gozetimi": PERIYOT,
-    "calisma_suresi": SINIR,
-    "dinlenme": MIKTAR,
-    "gurultu": SINIR,
-    "titresim": SINIR,
-    "toz_kimyasal": SINIR,
-    "aydinlatma": MIKTAR,
-    "havalandirma": MIKTAR,
-    "yuksekte_calisma": MIKTAR,
-    "kkd": MIKTAR,
-    "acil_durum": MIKTAR,
-    "ilkyardim": MIKTAR,
-    "risk_degerlendirme": PERIYOT,
-    "belgelendirme": MIKTAR,
-    "isg_uzmani": MIKTAR,
-    "depolama": BELIRSIZ,
-    "elektrik": BELIRSIZ,
-}
+# Where the qualifier came from
+SOURCE_LOCAL = "local"           # neighbourhood of the number
+SOURCE_PROVISION = "provision"   # chunk (provision) level
+SOURCE_NONE = "none"
 
-# ---------------------------------------------------------------------------
-# Nitelik (qualifier) kaliplari
-# ---------------------------------------------------------------------------
-EN_AZ = ("en az", "asgari", "asgarî", "az olmamak", "alt sinir", "minimum")
-EN_FAZLA = (
-    "en fazla", "en cok", "azami", "azamî", "asmayacak", "asmamak",
-    "gecmeyecek", "gecmemek", "ust sinir", "maksimum", "fazla olmamak",
-)
-PERIYOT_KALIP = (
-    "de bir", "da bir", "te bir", "ta bir", "yilda", "ayda", "haftada",
-    "gunde", "her yil", "her ay", "periyodik",
-)
-# Turkce mevzuat dilinde emredici kip: dogrudan belirtecler + edilgen genis
-# zaman ("yapilir", "saglanir") + gereklilik kipi ("-malidir/-melidir").
-# Dayanak: deontik modalite siniflandirma literaturu (arXiv 2211.12752;
-# ComplianceNLP arXiv 2604.23585) — yeni bir sema icat edilmiyor, Turkce
-# yuzey formlarina uyarlaniyor.
-ZORUNLU = (
-    # dogrudan
-    "zorunlu", "mecbur", "sart", "sarttir", "yukumlu", "yukumluluk",
-    "gerekir", "gereklidir", "esastir", "yasaktir", "hukmundedir",
-    "zorundadir", "kaydiyla",
-    # gereklilik kipi
-    "malidir", "melidir", "malari", "meleri",
-    # edilgen genis zaman (mevzuatta emredici islev tasir)
-    "saglanir", "yapilir", "verilir", "edilir", "alinir", "tutulur",
-    "kullanilir", "uygulanir", "duzenlenir", "belirlenir", "bulundurulur",
-    "olusturulur", "atanir", "gorevlendirilir", "denetlenir", "olculur",
-)
-TAVSIYE = (
-    "tavsiye", "onerilir", "olabilir", "tercihen", "mumkun oldugunca",
-    "onerilmektedir", "iyi uygulama",
-)
+# Modality
+MANDATORY = "mandatory"
+ADVISORY = "advisory"
+
+# Layer from which the protective direction was inferred
+LAYER_TEXT = "text"
+LAYER_TEXT_PROVISION = "text_provision"
+LAYER_CORPUS = "corpus"
+LAYER_MIXED = "mixed"
+LAYER_UNDETERMINED = "undetermined"
+
+
+@dataclass(frozen=True)
+class NormativeLexicon:
+    topics: dict[str, tuple[str, ...]]
+    topic_rank: dict[str, int]
+    min_qualifiers: tuple[str, ...]
+    max_qualifiers: tuple[str, ...]
+    period_markers: tuple[str, ...]
+    mandatory_markers: tuple[str, ...]
+    advisory_markers: tuple[str, ...]
+    labels: dict[str, dict[str, str]]
+    texts: dict[str, str]
+
+
+@lru_cache(maxsize=None)
+def _compile(profile: Profile) -> NormativeLexicon:
+    lex: dict[str, Any] = profile.lexicon("normative")
+    # The topic table is domain knowledge and needs expert validation.
+    # Topics are listed in priority order (see `primary_topic`).
+    topics = {k: tuple(v) for k, v in lex["topics"].items()}
+    return NormativeLexicon(
+        topics=topics,
+        topic_rank={k: i for i, k in enumerate(topics)},
+        min_qualifiers=tuple(lex["min_qualifiers"]),
+        max_qualifiers=tuple(lex["max_qualifiers"]),
+        period_markers=tuple(lex["period_markers"]),
+        mandatory_markers=tuple(lex["mandatory_markers"]),
+        advisory_markers=tuple(lex["advisory_markers"]),
+        labels=lex.get("labels", {}),
+        texts=lex["texts"],
+    )
+
+
+def normative_lexicon() -> NormativeLexicon:
+    """Compiled normative resources of the active profile."""
+    return _compile(get_profile())
+
+
+def topic_patterns() -> dict[str, tuple[str, ...]]:
+    """Topic id -> surface patterns (in priority order)."""
+    return normative_lexicon().topics
+
+
+def label(kind: str, key: str) -> str:
+    """Display label of an id (topics, units, qualifiers, directions, layers);
+    falls back to the id itself."""
+    return normative_lexicon().labels.get(kind, {}).get(key, key)
+
+
+def primary_topic(topics: frozenset[str] | set[str]) -> str:
+    """The topic reported when several topics are shared: the one listed first
+    in the profile."""
+    rank = normative_lexicon().topic_rank
+    return min(topics, key=lambda t: (rank.get(t, len(rank)), t))
 
 
 @dataclass
-class NormatifIddia:
-    deger: float
-    birim: str
-    tip: str                     # sure | oran | olcum
-    nitelik: str                 # en_az | en_fazla | periyot | tam
-    # Niteligin nereden geldigi: "yerel" (sayinin komsulugu) | "hukum"
-    # (parca duzeyi) | "yok". Katman raporlamasinda kullanilir; yerel belirtec
-    # hukum duzeyindekinden daha guvenilirdir.
-    nitelik_kaynagi: str = "yok"
-    modalite: str = "belirsiz"    # zorunlu | tavsiye | belirsiz
-    konular: frozenset[str] = field(default_factory=frozenset)
-    kaynak: str = ""
-    pencere: str = ""            # iddianin gectigi metin penceresi
+class NormativeClaim:
+    value: float
+    unit: str
+    kind: str                    # duration | measurement
+    qualifier: str               # min | max | period | exact
+    # Where the qualifier came from: "local" (neighbourhood of the number),
+    # "provision" (chunk level) or "none". A local marker is more reliable.
+    qualifier_source: str = SOURCE_NONE
+    modality: str = UNDETERMINED  # mandatory | advisory | undetermined
+    topics: frozenset[str] = field(default_factory=frozenset)
+    source: str = ""
+    window: str = ""             # text window around the claim
 
-    def ayni_boyut_mu(self, other: "NormatifIddia") -> bool:
-        """Iki iddia ayni yukumluluk boyutunu mu olcuyor?
+    def same_dimension(self, other: "NormativeClaim") -> bool:
+        """Do the two claims measure the same obligation dimension?
 
-        Uc kosulun HEPSI gerekir. Ilk olcumde yalnizca "ortak konu + birim
-        ailesi" kosulu kullanilmis ve gurultulu tespitler uretmisti:
-            "egitim: genel=3.0 yil (periyot) vs ozel=4.3 saat (tam)"
-            "kkd: genel=24.0 metre vs ozel=6.0 metre"
-        Ilkinde iki farkli boyut (kontrol periyodu vs egitim suresi) ayni
-        "sure" ailesinde toplanmis; ikincisinde konu anahtar kelimesi genis
-        pencerede rastlantisal eslesmis.
+        ALL three conditions are required; "shared topic + unit family" alone
+        produced noisy pairs (a 3-year inspection period vs a 4.3-hour training
+        duration; two unrelated metre values tied by an incidental keyword).
 
-        1. AYNI KANONIK BIRIM (aile degil): 3 yil ile 4.3 saat karsilastirilamaz.
-        2. UYUMLU NITELIK: periyot (iki kontrol arasi sure) ile en_az/tam
-           (bir yukumlulugun buyuklugu) ayni seyi olcmez.
-        3. ORTAK KONU.
+        1. SAME CANONICAL UNIT (not just the family): 3 years and 4.3 hours are
+           not comparable.
+        2. COMPATIBLE QUALIFIER: a period (interval between inspections) and a
+           min/exact amount do not measure the same thing.
+        3. SHARED TOPIC.
         """
-        if self.birim != other.birim:
+        if self.unit != other.unit:
             return False
-        if not self._nitelik_uyumlu(other):
+        if not self._qualifier_compatible(other):
             return False
-        return bool(self.konular & other.konular)
+        return bool(self.topics & other.topics)
 
-    def _nitelik_uyumlu(self, other: "NormatifIddia") -> bool:
-        """Nitelikler ayni yukumluluk turunu mu ifade ediyor?"""
-        # periyot yalnizca periyot ile karsilastirilir
-        if (self.nitelik == "periyot") != (other.nitelik == "periyot"):
+    def _qualifier_compatible(self, other: "NormativeClaim") -> bool:
+        """Do the qualifiers express the same kind of obligation?"""
+        # a period is only compared with a period
+        if (self.qualifier == QUAL_PERIOD) != (other.qualifier == QUAL_PERIOD):
             return False
-        # alt sinir (en_az) ile ust sinir (en_fazla) ayni boyutu olcmez;
-        # birinin "tam" olmasi tolere edilir (nitelik belirteci yakalanmamis
-        # olabilir).
-        ikili = {self.nitelik, other.nitelik}
-        if ikili == {"en_az", "en_fazla"}:
+        # a lower bound and an upper bound do not measure the same dimension;
+        # "exact" is tolerated (the marker may simply have been missed)
+        if {self.qualifier, other.qualifier} == {QUAL_MIN, QUAL_MAX}:
             return False
         return True
 
-    def _birim_ailesi(self) -> str:
-        if self.birim in SURE_BIRIMLERI:
-            return "sure"
-        return self.birim
+
+def _window(text: str, start: int, end: int, width: int = 70) -> str:
+    """Claim window. A narrow width keeps incidental topic keywords from tying
+    unrelated numbers together."""
+    return text[max(0, start - width) : min(len(text), end + width)]
 
 
-def _pencere(metin: str, bas: int, son: int, genislik: int = 70) -> str:
-    """Iddia penceresi.
+def _find_topics(text: str, max_topics: int = 3) -> frozenset[str]:
+    """Determine the topics of a chunk.
 
-    Genislik 120 -> 70 dusuruldu: 240 karakterlik pencerede konu anahtar
-    kelimeleri rastlantisal eslesip ilgisiz sayilari ayni konuya baglıyordu
-    ("saglik_gozetimi: genel=7.0 metre vs ozel=3.3 metre" gibi).
+    The WHOLE CHUNK is searched, not the claim window: like modality, the
+    topic is a property of the PROVISION, while the qualifier belongs to the
+    number. In list-style provisions ("Minimum durations of training
+    programmes are listed below. Very hazardous class 16 hours, hazardous
+    class 12 hours.") the topic keyword lies outside the number's window.
+
+    If more than `max_topics` topics match, the chunk is too general (title,
+    table of contents, purpose clause) and an empty set is returned: in a
+    critical system an uncertain match is better than a false conflict alarm.
     """
-    return metin[max(0, bas - genislik) : min(len(metin), son + genislik)]
-
-
-def _konulari_bul(metin: str, max_konu: int = 3) -> frozenset[str]:
-    """Konuyu belirler.
-
-    PENCERE DEGIL TUM PARCA: konu, modalite gibi HUKMUN ozelligidir; nitelik
-    ise sayinin. Ilk surumde konu da dar pencerede araniyordu ve liste
-    bicimindeki hukumlerde iddia tamamen kayboluyordu:
-
-        "Egitim programlarinin asgari sureleri asagida belirtilmistir.
-         Cok tehlikeli sinif 16 saat, tehlikeli sinif 12 saat."
-
-    Burada "egitim" ipucu, "16 saat" ifadesinin +-70 karakterlik penceresinin
-    DISINDA kalir ve iddia hic uretilmez.
-
-    `max_konu` siniri korunur: bundan fazla konu eslesirse parca cok genel
-    demektir (baslik, icindekiler, genel amac paragrafi) ve bos doner —
-    kritik sistemde belirsiz eslesme, yanlis celiski alarmindan iyidir.
-    """
-    bulunan = set()
-    for konu, kaliplar in KONU_KALIPLARI.items():
-        if any(k in metin for k in kaliplar):
-            bulunan.add(konu)
-    if len(bulunan) > max_konu:
+    found = {
+        topic
+        for topic, patterns in topic_patterns().items()
+        if any(p in text for p in patterns)
+    }
+    if len(found) > max_topics:
         return frozenset()
-    return frozenset(bulunan)
+    return frozenset(found)
 
 
-def _nitelik_bul(pencere: str, yuzey_bas: int, birim: str, yuzey_uzunluk: int) -> str:
-    """Nitelik belirtecini SAYIYA YAKIN pencerede arar.
+def detect_local_qualifier(
+    text: str, number_start: int, unit: str, surface_len: int
+) -> str:
+    """Look for a qualifier marker CLOSE to the number.
 
-    NEDEN DAR PENCERE: ilk surumde belirtecler 60-80 karakterlik pencerede
-    araniyordu ve korpustan turetim bunun bozuk oldugunu gosterdi. Gurultu
-    parcalari hem "85 dB" hem "yilda bir olcum yapilir" iceriyor; genis
-    pencerede periyot belirteci dB iddiasina yapisip konu yonunu
-    "periyot" yapiyordu (gurultu|db: 54 periyot sayimi). Ayni sekilde
-    "en az 3 yilda bir olcum ... 85 dB" ifadesi dB iddiasini "en_az"
-    isaretliyordu.
+    A narrow window is required: a wide window let a period marker such as
+    "measured once a year" attach to an "85 dB" claim in the same chunk, and a
+    preceding "at least 3 years" mark the dB claim as a minimum.
 
-    Kurallar:
-      * en_az / en_fazla : sayidan hemen ONCEKI 35 karakter
-      * en_fazla (sonek) : sayidan hemen SONRAKI 40 karakter ("asmayacak")
-      * periyot          : YALNIZCA birim bir zaman birimiyse ve belirtec
-                           sayi+birim ifadesinin hemen ardindaysa (20 karakter)
-                           -> "3 yilda bir", "yilda bir"
+    Rules:
+      * min / max      : the 35 characters right BEFORE the number
+      * max (suffix)   : the 40 characters right AFTER the number
+                         ("shall not exceed" after the value)
+      * period         : ONLY for time units, with the marker right after the
+                         number+unit (20 characters)
     """
-    on = pencere[max(0, yuzey_bas - 35) : yuzey_bas]
-    hemen_sonra = pencere[
-        yuzey_bas + yuzey_uzunluk : yuzey_bas + yuzey_uzunluk + 20
-    ]
-    sonra_genis = pencere[yuzey_bas + yuzey_uzunluk : yuzey_bas + yuzey_uzunluk + 40]
+    lex = normative_lexicon()
+    before = text[max(0, number_start - 35) : number_start]
+    right_after = text[number_start + surface_len : number_start + surface_len + 20]
+    after_wide = text[number_start + surface_len : number_start + surface_len + 40]
 
-    # Periyot once kontrol edilir: "en az 3 yilda bir" ifadesi hem en_az hem
-    # periyot tasir; boyut olarak periyottur (iki kontrol arasi sure).
-    if birim in SURE_BIRIMLERI and any(k in hemen_sonra for k in PERIYOT_KALIP):
-        return "periyot"
-    if any(k in on for k in EN_AZ):
-        return "en_az"
-    if any(k in on for k in EN_FAZLA):
-        return "en_fazla"
-    if any(k in sonra_genis for k in EN_FAZLA):
-        return "en_fazla"
-    return "tam"
+    # The period is checked first: "at least every 3 years" carries both a
+    # minimum and a period marker; its dimension is the period.
+    if unit in duration_units() and any(k in right_after for k in lex.period_markers):
+        return QUAL_PERIOD
+    if any(k in before for k in lex.min_qualifiers):
+        return QUAL_MIN
+    if any(k in before for k in lex.max_qualifiers):
+        return QUAL_MAX
+    if any(k in after_wide for k in lex.max_qualifiers):
+        return QUAL_MAX
+    return QUAL_EXACT
 
 
-def _hukum_niteligi(metin_norm: str) -> str:
-    """Hukum (parca) duzeyinde nitelik belirteci.
+def _provision_qualifier(text_norm: str) -> str:
+    """Qualifier marker at provision (chunk) level.
 
-    Turk mevzuati nitelik belirtecini sikca liste basinda bir kez verir:
+    Legislation often states the qualifier once at the head of a list
+    ("The MINIMUM durations are: very hazardous class 16 hours, hazardous
+    class 12 hours ..."): every number in the list is a minimum, but no marker
+    appears in its local window.
 
-        "Egitim programlarinin ASGARI sureleri asagida belirtilmistir:
-         Cok tehlikeli sinif: 16 saat, Tehlikeli sinif: 12 saat ..."
-
-    Bu durumda listedeki her sayi bir asgari esiktir ama yerel pencerede
-    belirtec yoktur (olculen: iddialarin %91.9'u 'tam'). Hukum duzeyinde
-    belirtec aramak kapsami artirir.
-
-    GUVENLIK KOSULU: yalnizca parcada TEK TIP belirtec varsa uygulanir.
-    Hem asgari hem ust sinir dili iceren parcalar belirsiz birakilir; aksi
-    halde yanlis yon atanabilir.
+    SAFETY CONDITION: applied only if the chunk contains markers of ONE kind.
+    Chunks with both minimum and maximum language stay undetermined;
+    otherwise a wrong direction could be assigned.
     """
-    az = any(k in metin_norm for k in EN_AZ)
-    fazla = any(k in metin_norm for k in EN_FAZLA)
-    if az and not fazla:
-        return "en_az"
-    if fazla and not az:
-        return "en_fazla"
-    return "tam"
+    lex = normative_lexicon()
+    has_min = any(k in text_norm for k in lex.min_qualifiers)
+    has_max = any(k in text_norm for k in lex.max_qualifiers)
+    if has_min and not has_max:
+        return QUAL_MIN
+    if has_max and not has_min:
+        return QUAL_MAX
+    return QUAL_EXACT
 
 
-def _modalite_bul(metin: str) -> str:
-    """Hukmun emredici mi tavsiye mi oldugunu belirler.
+def _find_modality(text: str) -> str:
+    """Is the provision mandatory or advisory?
 
-    ONEMLI: modalite, sayinin komsulugunun degil HUKMUN ozelligidir. Ilk
-    surumde sayinin +-70 karakterlik penceresinde arandi ve kapsam yalnizca
-    %13.0 cikti; mevzuat metni yukumlulugu sikca ayri bir cumlede kuruyor
-    ("... asgari sureler asagida belirtilmistir. Cok tehlikeli sinif: 16 saat").
-    Bu nedenle modalite TUM PARCA metninde aranir. Parca zaten tipik olarak
-    tek bir hukum/madde kapsar.
+    Modality is a property of the PROVISION, not of the number's
+    neighbourhood: legislation often sets the obligation in a separate
+    sentence. It is therefore searched in the whole chunk, which typically
+    covers one provision/article. The marker lists follow the deontic
+    modality classification literature, adapted to the surface forms of the
+    profile language.
     """
-    if any(k in metin for k in ZORUNLU):
-        return "zorunlu"
-    if any(k in metin for k in TAVSIYE):
-        return "tavsiye"
-    return "belirsiz"
+    lex = normative_lexicon()
+    if any(k in text for k in lex.mandatory_markers):
+        return MANDATORY
+    if any(k in text for k in lex.advisory_markers):
+        return ADVISORY
+    return UNDETERMINED
 
 
-_SAYI_BIRIM_RE = re.compile(
-    r"(?<![\w.,])(\d{1,3}(?:[.\s]\d{3})*(?:[.,]\d+)?)\s*"
-    r"(" + "|".join(sorted((re.escape(k) for k in BIRIMLER), key=len, reverse=True))
-    + r")[a-z]{0,7}(?![a-z])",
-    re.IGNORECASE,
-)
-
-
-def iddialari_cikar(metin: str, kaynak: str = "") -> list[NormatifIddia]:
-    """Bir mevzuat parcasindan yapili normatif iddialari cikarir."""
-    norm = _normalize(metin)
-    out: list[NormatifIddia] = []
-    for m in _SAYI_BIRIM_RE.finditer(norm):
-        deger = _sayi_coz(m.group(1))
-        if deger is None:
+def extract_normative_claims(text: str, source: str = "") -> list[NormativeClaim]:
+    """Extract structured normative claims from a legislation chunk."""
+    norm = normalize_text(text)
+    units = unit_table()
+    durations = duration_units()
+    out: list[NormativeClaim] = []
+    for m in quantity_regex().finditer(norm):
+        value = parse_number(m.group(1))
+        if value is None:
             continue
-        birim = BIRIMLER.get(m.group(2).lower())
-        if not birim:
+        unit = units.get(m.group(2).lower())
+        if not unit:
             continue
-        pencere = _pencere(norm, m.start(), m.end())
-        yuzey = m.group(0)
-        yuzey_bas = pencere.find(yuzey)
-        if yuzey_bas < 0:
-            yuzey_bas = len(pencere) // 2
-        konular = _konulari_bul(norm)  # konu HUKUM duzeyinde belirlenir
-        if not konular:
-            # Konusu belirlenemeyen sayi celiski karsilastirmasina girmez;
-            # aksi halde tarih/liste numarasi gibi degerler gurultu uretir.
+        window = _window(norm, m.start(), m.end())
+        surface = m.group(0)
+        surface_start = window.find(surface)
+        if surface_start < 0:
+            surface_start = len(window) // 2
+        topics = _find_topics(norm)  # topic is a provision-level property
+        if not topics:
+            # A number without a topic is not compared for conflicts;
+            # otherwise dates and list numbers produce noise.
             continue
-        nitelik = _nitelik_bul(pencere, yuzey_bas, birim, len(yuzey))
-        nitelik_kaynagi = "yerel" if nitelik != "tam" else "yok"
-        if nitelik == "tam":
-            # Yerel belirtec yoksa hukum duzeyine bak (liste basi belirteci)
-            hukum = _hukum_niteligi(norm)
-            if hukum != "tam":
-                nitelik, nitelik_kaynagi = hukum, "hukum"
+        qualifier = detect_local_qualifier(window, surface_start, unit, len(surface))
+        qualifier_source = SOURCE_LOCAL if qualifier != QUAL_EXACT else SOURCE_NONE
+        if qualifier == QUAL_EXACT:
+            # No local marker: fall back to the provision level (list head)
+            provision = _provision_qualifier(norm)
+            if provision != QUAL_EXACT:
+                qualifier, qualifier_source = provision, SOURCE_PROVISION
 
         out.append(
-            NormatifIddia(
-                deger=deger,
-                birim=birim,
-                tip="sure" if birim in SURE_BIRIMLERI else "olcum",
-                nitelik=nitelik,
-                nitelik_kaynagi=nitelik_kaynagi,
-                # Parcanin TAMAMI verilir (yukumluluk ayri cumlede olabilir)
-                modalite=_modalite_bul(norm),
-                konular=konular,
-                kaynak=kaynak,
-                pencere=pencere.strip(),
+            NormativeClaim(
+                value=value,
+                unit=unit,
+                kind=DURATION if unit in durations else MEASUREMENT,
+                qualifier=qualifier,
+                qualifier_source=qualifier_source,
+                # The whole chunk is used (the obligation may be in another sentence)
+                modality=_find_modality(norm),
+                topics=topics,
+                source=source,
+                window=window.strip(),
             )
         )
     return out
 
 
-def sorunun_konulari(soru: str) -> frozenset[str]:
-    """Sorunun hangi konulari hakkinda oldugunu belirler.
+def question_topics(question: str) -> frozenset[str]:
+    """Topics a question is about.
 
-    Celiski cozumlemesinde filtre olarak kullanilir: baglamda bulunan bir
-    sayisal uyusmazlik, SORULAN sey hakkinda degilse kullaniciya sunulacak
-    bir celiski degildir. Bu filtre olmadan mevzuat parcalarindaki ilgisiz
-    sayilar yanlis alarm uretiyor.
-
-    Konu sayisi sinirlamasi UYGULANMAZ: soru metni kisa oldugu icin
-    coklu konu eslesmesi dogal ve bilgi vericidir.
+    Used as a filter in conflict resolution: a numeric mismatch in the context
+    that is not about what was ASKED is not a conflict to report. No topic
+    limit is applied: a question is short, so several matches are natural
+    and informative.
     """
-    norm = _normalize(soru)
-    bulunan = set()
-    for konu, kaliplar in KONU_KALIPLARI.items():
-        if any(k in norm for k in kaliplar):
-            bulunan.add(konu)
-    return frozenset(bulunan)
+    norm = normalize_text(question)
+    return frozenset(
+        topic
+        for topic, patterns in topic_patterns().items()
+        if any(p in norm for p in patterns)
+    )
 
 
-def _turetilmis_tabloyu_yukle() -> dict[str, str]:
-    """Korpustan turetilmis (konu|birim) -> yon tablosunu yukler.
+# ---------------------------------------------------------------------------
+# Corpus-derived direction table
+# ---------------------------------------------------------------------------
+def direction_table_path() -> Path:
+    """Runtime direction table: the locally derived one if present, otherwise
+    the one shipped with the profile."""
+    local = settings.processed_dir / "direction_table.json"
+    if local.exists():
+        return local
+    return get_profile().root / "direction_table.json"
 
-    `src/ingestion/derive_direction_table.py` uretir. Dosya yoksa bos doner ve
-    Katman 2 devre disi kalir (her sey eskalasyona gider) — sessiz bir
-    varsayima dusmek yerine acik davranis.
+
+@lru_cache(maxsize=None)
+def _load_direction_table(path: Path) -> dict[str, str]:
+    """Load the corpus-derived (topic|unit) -> direction table.
+
+    Produced by `src/ingestion/derive_direction_table.py`. If the file is
+    missing, an empty table is returned and layer 2 is disabled (everything
+    without a text marker escalates): explicit behavior instead of a silent
+    default.
     """
-    import json
-
-    yol = settings.processed_dir / "direction_table.json"
-    if not yol.exists():
+    if not path.exists():
         logger.warning(
-            "Turetilmis yon tablosu yok (%s). Katman 2 devre disi; yon yalnizca "
-            "metin belirtecinden turetilecek. Uretmek icin: "
+            "Derived direction table not found (%s). Layer 2 disabled; the "
+            "direction is inferred from text markers only. To create it run: "
             "python -m src.ingestion.derive_direction_table",
-            yol,
+            path,
         )
         return {}
     try:
-        with yol.open(encoding="utf-8") as fh:
-            veri = json.load(fh)
-        return {k: v for k, v in (veri.get("yonler") or {}).items() if v != BELIRSIZ}
+        with path.open(encoding="utf-8") as fh:
+            data = json.load(fh)
+        if "directions" not in data:
+            logger.warning(
+                "Direction table %s has no 'directions' key (old format?); "
+                "layer 2 disabled. Re-run python -m src.ingestion.derive_direction_table",
+                path,
+            )
+        return {
+            k: v for k, v in (data.get("directions") or {}).items() if v != UNDETERMINED
+        }
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Turetilmis yon tablosu okunamadi: %s", exc)
+        logger.warning("Could not read the derived direction table: %s", exc)
         return {}
 
 
-_TURETILMIS: dict[str, str] | None = None
+def derived_directions() -> dict[str, str]:
+    """(topic|unit) -> direction, excluding undetermined entries."""
+    return _load_direction_table(direction_table_path())
 
 
-def koruyuculuk_yonu(iddia: NormatifIddia) -> tuple[str, str]:
-    """Hangi yonun daha koruyucu oldugunu ve BUNU HANGI KATMANDAN cikardigini doner.
+def protective_direction(claim: NormativeClaim) -> tuple[str, str]:
+    """Return which direction is protective and FROM WHICH LAYER it was inferred.
 
-    Uc katmanli cikarim (katman raporlanir; makalede sonuclar katman bazinda
-    ayri verilir, en guclu iddialar Katman 1'e dayanir):
+    Three-layer inference (the layer is reported so that results can be
+    broken down by layer; the strongest results rest on layer 1):
 
-      Katman 1 "metin"   : iddianin KENDI nitelik belirteci. En guvenilir
-                           sinyal, cunku mevzuat metninin kendi ifadesi.
-                             en_az    -> asgari esik -> buyuk deger koruyucu
-                             en_fazla -> ust sinir   -> kucuk deger koruyucu
-                             periyot  -> kontrol araligi -> kucuk koruyucu
-                           Olculen kapsam: iddialarin ~%10-20'si.
-      Katman 2 "korpus"  : (konu, birim) ikilisi icin korpustan TURETILMIS yon
-                           (bkz. src/ingestion/derive_direction_table.py). Elle
-                           yazilmis tablo karar yolunda KULLANILMAZ; yalnizca
-                           turetim raporunda karsilastirma icin durur.
-      Katman 3 "belirsiz": yon belirlenemiyor -> ESKALASYON. Kritik sistemde
-                           tahmin etmek yerine insana devretmek dogrudur.
+      Layer 1 "text"         : the claim's OWN qualifier marker, i.e. the
+                               legislation's own wording.
+                                 min    -> lower bound -> larger is protective
+                                 max    -> upper bound -> smaller is protective
+                                 period -> inspection interval -> smaller
+      Layer 2 "corpus"       : direction DERIVED from the corpus for the
+                               (topic, unit) pair (see
+                               src/ingestion/derive_direction_table.py). A
+                               hand-written table is NOT used for decisions.
+      Layer 3 "undetermined" : no direction -> ESCALATION. In a critical
+                               system handing over to a human is better than
+                               guessing.
 
     Returns:
-        (yon, katman) — yon: miktar|sinir|periyot|belirsiz
+        (direction, layer) - direction: amount | limit | period | undetermined
     """
-    # --- Katman 1: metnin kendi belirteci ---
-    # Belirtecin yerel (sayinin komsulugu) mu hukum duzeyi (liste basi) mi
-    # oldugu ayri raporlanir: yerel daha guvenilirdir.
-    katman = "metin" if iddia.nitelik_kaynagi == "yerel" else "metin_hukum"
-    if iddia.nitelik == "periyot":
-        return PERIYOT, katman
-    if iddia.nitelik == "en_az":
-        return MIKTAR, katman
-    if iddia.nitelik == "en_fazla":
-        return SINIR, katman
+    # Layer 1: the text's own marker. Local (number neighbourhood) and
+    # provision-level (list head) markers are reported separately.
+    layer = LAYER_TEXT if claim.qualifier_source == SOURCE_LOCAL else LAYER_TEXT_PROVISION
+    if claim.qualifier == QUAL_PERIOD:
+        return PERIOD, layer
+    if claim.qualifier == QUAL_MIN:
+        return AMOUNT, layer
+    if claim.qualifier == QUAL_MAX:
+        return LIMIT, layer
 
-    # --- Katman 2: korpustan turetilmis (konu, birim) tablosu ---
-    global _TURETILMIS
-    if _TURETILMIS is None:
-        _TURETILMIS = _turetilmis_tabloyu_yukle()
-
-    yonler = {
-        _TURETILMIS[anahtar]
-        for k in iddia.konular
-        if (anahtar := f"{k}|{iddia.birim}") in _TURETILMIS
+    # Layer 2: corpus-derived (topic, unit) table
+    table = derived_directions()
+    directions = {
+        table[key]
+        for t in claim.topics
+        if (key := f"{t}|{claim.unit}") in table
     }
-    if len(yonler) == 1:
-        return next(iter(yonler)), "korpus"
+    if len(directions) == 1:
+        return next(iter(directions)), LAYER_CORPUS
 
-    # Birden fazla konu farkli yon veriyorsa veya hic eslesme yoksa -> eskalasyon
-    return BELIRSIZ, "belirsiz"
+    # Several topics disagree, or no match -> escalation
+    return UNDETERMINED, LAYER_UNDETERMINED
 
 
-def daha_koruyucu(
-    a: NormatifIddia, b: NormatifIddia
-) -> tuple[str, str, str]:
-    """Iki iddiadan hangisi daha koruyucu?
+def more_protective(a: NormativeClaim, b: NormativeClaim) -> tuple[str, str, str]:
+    """Which of the two claims is more protective?
 
     Returns:
-        ("a" | "b" | "esit" | "belirsiz", gerekce, katman)
-        katman: "metin" | "korpus" | "karisik" | "belirsiz"
+        ("a" | "b" | "equal" | "undetermined", rationale, layer)
+        layer: "text" | "corpus" | "mixed" | "undetermined"
     """
-    yon_a, kat_a = koruyuculuk_yonu(a)
-    yon_b, kat_b = koruyuculuk_yonu(b)
+    texts = normative_lexicon().texts
+    dir_a, layer_a = protective_direction(a)
+    dir_b, layer_b = protective_direction(b)
 
-    if yon_a == BELIRSIZ or yon_b == BELIRSIZ:
+    if dir_a == UNDETERMINED or dir_b == UNDETERMINED:
+        return "undetermined", texts["direction_undetermined"], LAYER_UNDETERMINED
+    if dir_a != dir_b:
         return (
-            "belirsiz",
-            "Koruyuculuk yonu belirlenemedi (metin belirteci yok ve korpustan "
-            "turetilemedi).",
-            "belirsiz",
-        )
-    if yon_a != yon_b:
-        return (
-            "belirsiz",
-            f"Iki taraf farkli boyut veriyor (yon_a={yon_a}/{kat_a}, "
-            f"yon_b={yon_b}/{kat_b}); karsilastirma yapilamaz.",
-            "belirsiz",
+            "undetermined",
+            texts["direction_mismatch"].format(
+                direction_a=label("directions", dir_a),
+                layer_a=label("layers", layer_a),
+                direction_b=label("directions", dir_b),
+                layer_b=label("layers", layer_b),
+            ),
+            LAYER_UNDETERMINED,
         )
 
-    # Katman: iki taraf da metinden geldiyse "metin" (en guclu), aksi halde
-    # en zayif halkanin adi raporlanir.
-    katman = "metin" if kat_a == kat_b == "metin" else (
-        "korpus" if kat_a == kat_b == "korpus" else "karisik"
-    )
+    # Layer: "text" if both sides come from local text markers (strongest),
+    # "corpus" if both come from the corpus table, otherwise "mixed".
+    if layer_a == layer_b == LAYER_TEXT:
+        layer = LAYER_TEXT
+    elif layer_a == layer_b == LAYER_CORPUS:
+        layer = LAYER_CORPUS
+    else:
+        layer = LAYER_MIXED
 
-    if a.deger == b.deger:
-        return "esit", "Degerler ayni.", katman
+    if a.value == b.value:
+        return "equal", texts["equal_values"], layer
 
-    yon = yon_a
-    if yon == MIKTAR:
-        kazanan = "a" if a.deger > b.deger else "b"
-        return kazanan, (
-            f"Miktar boyutu: buyuk deger daha koruyucu "
-            f"({a.deger} vs {b.deger} {a.birim}) [yon kaynagi: {katman}]."
-        ), katman
-    # SINIR ve PERIYOT: kucuk deger daha koruyucu
-    kazanan = "a" if a.deger < b.deger else "b"
-    etiket = "Sinir degeri" if yon == SINIR else "Kontrol periyodu"
-    return kazanan, (
-        f"{etiket}: kucuk deger daha koruyucu "
-        f"({a.deger} vs {b.deger} {a.birim}) [yon kaynagi: {katman}]."
-    ), katman
+    fmt = {
+        "value_a": a.value,
+        "value_b": b.value,
+        "unit": label("units", a.unit),
+        "layer": label("layers", layer),
+    }
+    if dir_a == AMOUNT:
+        winner = "a" if a.value > b.value else "b"
+        return winner, texts["amount_rationale"].format(**fmt), layer
+    # LIMIT and PERIOD: the smaller value is more protective
+    winner = "a" if a.value < b.value else "b"
+    name = texts["limit_label"] if dir_a == LIMIT else texts["period_label"]
+    return winner, texts["smaller_rationale"].format(label=name, **fmt), layer

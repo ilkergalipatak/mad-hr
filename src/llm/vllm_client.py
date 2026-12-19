@@ -1,8 +1,7 @@
-"""vLLM (OpenAI uyumlu) icin asenkron LLM istemcisi — httpx + Bearer auth destekli.
+"""Asynchronous client for OpenAI-compatible LLM servers (e.g. vLLM), httpx + Bearer auth.
 
-- chat(): retry + timeout
-- chat_json(): JSON-mode dogrulama
-- Server-Sent Events (SSE) streaming mantigini cozer.
+- chat(): streaming generation with retry and timeout
+- chat_json(): JSON-mode call with optional pydantic validation
 """
 from __future__ import annotations
 
@@ -24,8 +23,8 @@ T = TypeVar("T", bound=BaseModel)
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
 _THINK_CLOSE_RE = re.compile(r"</think\s*>", re.IGNORECASE)
-# Etiketsiz reasoning izi: Qwen3 ailesi JSON istenmeyen duz metin uretimlerinde
-# cikti basina "Here's a thinking process:" gibi bir blok koyabiliyor.
+# Untagged reasoning trace: Qwen3 models may start plain-text output with a
+# block such as "Here's a thinking process:".
 _THINK_PLAIN_RE = re.compile(
     r"^\s*(here'?s\s+(a|my)\s+thinking\s+process|thinking\s+process\s*:|"
     r"let'?s\s+think\s+step\s+by\s+step)",
@@ -34,116 +33,99 @@ _THINK_PLAIN_RE = re.compile(
 
 
 def strip_thinking(raw: str) -> str:
-    """Modelin reasoning izini uretilen metinden ayiklar.
+    """Remove the model's reasoning trace from generated text.
 
-    Neden kritik: `chat_json()` JSON alanini cektigi icin MAD-HR ciktilari
-    dogal olarak temiz kaliyordu, buna karsin duz metin ureten `chat()`
-    yolunu kullanan 9 baseline'in cevaplarinin %94-100'u reasoning izi
-    iceriyordu. Bu asimetri ROUGE-L, token-F1, BERTScore, answer_relevancy ve
-    halusinasyon skorlarinin tamamini bozuyor: baseline'lar baglami izin icinde
-    birebir alintiladigi icin "desteklenen iddia" sayilari yapay olarak
-    yukseliyor, gold cevaba kiyasla uzunluk patladigi icin ortusme metrikleri
-    dusuyordu. Ayiklama hem uretim aninda hem de gecmis verinin
-    temizlenmesinde (evaluation/sanitize_answers.py) ayni fonksiyonla yapilir.
+    Without this, plain-text generations can contain the reasoning trace,
+    which distorts every answer-quality metric.
     """
     if not raw:
         return ""
     text = raw
-    # En guvenilir sinir: son </think> etiketinden sonrasi.
-    kapaniklar = list(_THINK_CLOSE_RE.finditer(text))
-    if kapaniklar:
-        text = text[kapaniklar[-1].end():]
+    # Most reliable boundary: everything after the last </think> tag.
+    closings = list(_THINK_CLOSE_RE.finditer(text))
+    if closings:
+        text = text[closings[-1].end():]
         return text.strip()
-    # Etiket yoksa ve metin bir reasoning kalibiyla basliyorsa, son
-    # "(Output Generation)" benzeri isaretten sonrasini almayi dene.
+    # No tag but the text starts with a reasoning pattern: keep what follows
+    # the last "(Output Generation)"-like marker.
     if _THINK_PLAIN_RE.match(text):
-        for isaret in ("*(Output Generation)*", "(Output Generation)", "*Output Generation*"):
-            if isaret in text:
-                return text.split(isaret)[-1].strip()
+        for marker in ("*(Output Generation)*", "(Output Generation)", "*Output Generation*"):
+            if marker in text:
+                return text.split(marker)[-1].strip()
     return text.strip()
 
 
-def _ayikla_guvenli(raw: str) -> str:
-    """strip_thinking, ama sonuc bos cikarsa ham metne geri doner.
+def _strip_safely(raw: str) -> str:
+    """strip_thinking, falling back to the raw text if the result is empty.
 
-    Olculmus risk: model yalnizca reasoning izi uretip `</think>` ile
-    bitirirse ayiklama BOS string dondurur ve cevap sessizce kaybolur.
-    Bos cevap, kirli cevaptan daha kotudur.
+    If the model produced only a reasoning trace, stripping would silently
+    return an empty answer; an empty answer is worse than an unclean one.
     """
-    ayiklanmis = strip_thinking(raw)
-    if ayiklanmis:
-        return ayiklanmis
+    stripped = strip_thinking(raw)
+    if stripped:
+        return stripped
     if raw and raw.strip():
-        logger.warning(
-            "strip_thinking bos sonuc verdi; ham metne geri donuluyor "
-            "(uzunluk=%d)",
-            len(raw),
-        )
+        logger.warning("strip_thinking returned an empty result; falling back to raw text (length=%d)", len(raw))
         return raw.strip()
     return ""
 
 
 def parse_json(raw: str) -> dict:
-    """LLM ciktisindan JSON nesnesini guvenli sekilde ayiklar."""
+    """Safely extract a JSON object from LLM output."""
     text = raw
 
-    # Qwen gibi modellerin <think> bloklarini yoksay
+    # Ignore <think> blocks (Qwen and similar models).
     if "</think>" in text:
         text = text.split("</think>")[-1]
 
     fence = _FENCE_RE.search(text)
     if fence:
         text = fence.group(1)
-        
+
     object_start = text.find("{")
     array_start = text.find("[")
     starts = [pos for pos in (object_start, array_start) if pos >= 0]
     if not starts:
-        raise ValueError(f"LLM ciktisinda JSON bulunamadi: {raw[:200]!r}")
+        raise ValueError(f"No JSON found in LLM output: {raw[:200]!r}")
     start = min(starts)
-    
+
     try:
         decoder = json.JSONDecoder(strict=False)
         obj, _ = decoder.raw_decode(text[start:])
         if not isinstance(obj, dict):
-            raise ValueError(
-                "LLM ciktisi JSON nesnesi olmali; "
-                f"{type(obj).__name__} alindi"
-            )
+            raise ValueError(f"LLM output must be a JSON object; got {type(obj).__name__}")
         return obj
     except json.JSONDecodeError as exc:
-        raise ValueError(f"JSON cikarilirken hata (Ekstra veri sorunu cozulemedi): {exc}")
+        raise ValueError(f"Could not parse JSON from LLM output: {exc}")
 
 
 class VLLMClient:
-    """OpenAI-uyumlu asenkron LLM istemcisi.
+    """Asynchronous OpenAI-compatible LLM client.
 
-    ESZAMANLILIK: semafor SINIF DUZEYINDE paylasilir. Pipeline birden fazla
-    VLLMClient ornegi yaratir (router, savunucu, karsit, hakem) ve benchmark
-    11 mimariyi paralel kosturur; ornek basina semafor toplam yuku
-    sinirlamazdi. Sinif duzeyi semafor tum istemcilerin toplam eszamanli
-    istegini `settings.max_concurrent_requests` ile sinirlar.
+    CONCURRENCY: the semaphore is shared at CLASS level. The pipeline creates
+    several clients (router, advocate, opponent, judge); a per-instance
+    semaphore would not bound the total load. The class-level semaphore limits
+    concurrent requests of all clients to `settings.max_concurrent_requests`.
     """
 
-    _semafor: "asyncio.Semaphore | None" = None
-    _semafor_limiti: int = 0
+    _semaphore: "asyncio.Semaphore | None" = None
+    _semaphore_limit: int = 0
 
     @classmethod
-    def _semaforu_al(cls) -> "asyncio.Semaphore":
+    def _get_semaphore(cls) -> "asyncio.Semaphore":
         limit = max(1, settings.max_concurrent_requests)
-        # Ayar calisma aninda degistirilirse semafor yeniden kurulur.
-        if cls._semafor is None or cls._semafor_limiti != limit:
-            cls._semafor = asyncio.Semaphore(limit)
-            cls._semafor_limiti = limit
-        return cls._semafor
+        # Rebuild the semaphore if the setting changes at runtime.
+        if cls._semaphore is None or cls._semaphore_limit != limit:
+            cls._semaphore = asyncio.Semaphore(limit)
+            cls._semaphore_limit = limit
+        return cls._semaphore
 
     def __init__(
         self,
         base_url: str | None = None,
         model: str | None = None,
         api_key: str | None = None,
-        # None -> settings.stream_echo (benchmark'ta KAPALI). Paralel kosumda
-        # birden fazla akis ayni stdout'a yazdiginda cikti ic ice gecer.
+        # None -> settings.stream_echo (off by default; parallel streams would interleave on stdout).
         show_stream_output: bool | None = None,
     ):
         self.base_url = (base_url or settings.llm_base_url).rstrip("/")
@@ -153,7 +135,6 @@ class VLLMClient:
             settings.stream_echo if show_stream_output is None else show_stream_output
         )
 
-        # HTTP istemcisi — Authorization header'i varsa ekle
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -173,40 +154,33 @@ class VLLMClient:
         temperature: float | None = None,
         enable_thinking: bool | None = None,
     ) -> str:
-        """Duz metin uretimi.
+        """Plain-text generation.
 
         enable_thinking:
-            None  -> settings.enable_thinking_generation kullanilir (varsayilan False).
-            False -> sunucuda reasoning kapatilir VE gelen metinden iz ayiklanir.
-            True  -> reasoning acik birakilir (yalnizca hata ayiklama icin).
-
-        Varsayilanin False olmasi bilincli bir olcum karari: baseline'lar bu
-        yolu kullandigi icin reasoning izi tum cevap-kalitesi metriklerine
-        karisiyordu; MAD-HR ise `chat_json()` kullandigi icin temiz kaliyordu.
-        Ayni uretim kosullari olmadan mimari karsilastirmasi gecerli degil.
+            None  -> settings.enable_thinking_generation (default False).
+            False -> reasoning disabled on the server AND stripped from the text.
+            True  -> reasoning left on (debugging only).
         """
         messages = [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ]
-        
-        # OpenAI API (vLLM) payload
+
         payload: dict = {
             "model": self.model,
             "messages": messages,
-            "stream": True,  # Timeout onlemek icin streaming acik
+            "stream": True,  # streaming avoids gateway timeouts on long generations
             "temperature": settings.llm_temperature if temperature is None else temperature,
-            "max_tokens": 8192,  # Uzun paragraflarin kesilmesini onlemek icin eklendi
+            "max_tokens": 8192,  # avoid truncating long answers
         }
 
         if enable_thinking is None:
             enable_thinking = settings.enable_thinking_generation
 
         if json_mode:
-            # vLLM'in OpenAI uyumlu sunucusu JSON object response_format'ini
-            # destekler. Qwen3 ailesinde dusunmeyi kapatmak, modelin token
-            # butcesini "Here's a thinking process..." ile tuketip final JSON'a
-            # ulasamamasi sorununu da onler.
+            # vLLM's OpenAI-compatible server supports the JSON-object response
+            # format. Disabling thinking also keeps Qwen3 models from spending
+            # the token budget on reasoning before the final JSON.
             payload["response_format"] = {"type": "json_object"}
             enable_thinking = False
 
@@ -217,31 +191,24 @@ class VLLMClient:
         for attempt in range(settings.llm_max_retries):
             try:
                 full_content = ""
-                # Semafor: eszamanli istek sayisini sinirlar. Beklerken sira
-                # istemcide tutulur; sunucu tikanip zaman asimina dusmez.
-                async with self._semaforu_al():
-                    # vLLM / OpenAI endpoint'i /chat/completions seklindedir
-                    async with self._client.stream(
-                        "POST", "/chat/completions", json=payload
-                    ) as resp:
+                # The semaphore bounds concurrent requests; waiting happens on
+                # the client side instead of overloading the server.
+                async with self._get_semaphore():
+                    async with self._client.stream("POST", "/chat/completions", json=payload) as resp:
                         resp.raise_for_status()
                         async for line in resp.aiter_lines():
                             if not line.strip():
                                 continue
-
-                            # Server-Sent Events (SSE) formati
+                            # Server-Sent Events format
                             if line.startswith("data: "):
                                 data_str = line[6:].strip()
                                 if data_str == "[DONE]":
                                     break
-
                                 try:
                                     data = json.loads(data_str)
                                     choices = data.get("choices", [])
                                     if choices:
-                                        delta = choices[0].get("delta", {})
-                                        chunk = delta.get("content", "")
-
+                                        chunk = choices[0].get("delta", {}).get("content", "")
                                         if chunk:
                                             full_content += chunk
                                         if chunk and self.show_stream_output:
@@ -252,48 +219,37 @@ class VLLMClient:
                                                 pass
                                 except json.JSONDecodeError:
                                     pass
-                
+
                 if self.show_stream_output:
                     sys.stdout.write("\n")
                     sys.stdout.flush()
 
-                # BOS YANIT = BASARISIZLIK. Onceki surumde sunucu basarili ama
-                # bos bir yanit dondurdugunde (paralel kosumda tikanikliktan
-                # dolayi olusuyor) bu sessizce kabul ediliyordu: retry dongusu
-                # yalnizca ISTISNA halinde tetikleniyor. Olculen etki: 20 soruda
-                # 6 (mimari, soru) cifti bos cevapla kaydedildi (~%3 kayip).
-                # Simdi istisna firlatilip yeniden deneme zinciri devreye girer.
+                # An empty response counts as a failure so that the retry loop
+                # kicks in (overloaded servers sometimes return empty streams).
                 if not full_content.strip():
-                    raise RuntimeError(
-                        "LLM bos yanit dondurdu (stream icerik uretmedi)"
-                    )
+                    raise RuntimeError("LLM returned an empty response (stream produced no content)")
 
-                # JSON modunda ayiklama parse_json icinde yapilir; duz metin
-                # yolunda ise burada temizlenir. Sunucu `enable_thinking=False`
-                # bayragini yoksayarsa (farkli vLLM/Ollama surumleri) iz yine
-                # metne karisabilir; bu nedenle sunucu ayari ile istemci
-                # ayiklamasi birlikte uygulanir.
+                # In JSON mode the trace is removed in parse_json; for plain text
+                # it is removed here. Server flag and client-side stripping are
+                # combined because some server versions ignore the flag.
                 if json_mode or enable_thinking:
                     return full_content.strip()
-                return _ayikla_guvenli(full_content)
-                
+                return _strip_safely(full_content)
+
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 wait = 2**attempt
-                exc_name = type(exc).__name__
                 logger.warning(
-                    "vLLM chat hatasi (deneme %d/%d): [%s] %s — %ss bekleniyor",
+                    "LLM chat error (attempt %d/%d): [%s] %s; retrying in %ss",
                     attempt + 1,
                     settings.llm_max_retries,
-                    exc_name,
-                    str(exc) or "(empty msg)",
+                    type(exc).__name__,
+                    str(exc) or "(empty message)",
                     wait,
                 )
                 await asyncio.sleep(wait)
-                
-        raise RuntimeError(
-            f"vLLM chat {settings.llm_max_retries} denemede basarisiz: {last_err}"
-        )
+
+        raise RuntimeError(f"LLM chat failed after {settings.llm_max_retries} attempts: {last_err}")
 
     async def chat_json(
         self,
@@ -301,7 +257,7 @@ class VLLMClient:
         user: str,
         schema: type[T] | None = None,
     ) -> T | dict:
-        """JSON-mode cagri. `schema` verilirse pydantic ile dogrular ve dondurur."""
+        """JSON-mode call. If `schema` is given, the result is validated with pydantic."""
         last_err: Exception | None = None
         for attempt in range(settings.llm_max_retries):
             raw = await self.chat(system, user, json_mode=True)
@@ -311,13 +267,13 @@ class VLLMClient:
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 logger.warning(
-                    "JSON ayristirma hatasi (deneme %d/%d): %s",
+                    "JSON parsing error (attempt %d/%d): %s",
                     attempt + 1,
                     settings.llm_max_retries,
                     exc,
                 )
-        raise RuntimeError(f"Gecerli JSON uretilemedi: {last_err}")
+        raise RuntimeError(f"Could not obtain valid JSON: {last_err}")
 
     async def close(self) -> None:
-        """HTTP istemcisini kapat."""
+        """Close the HTTP client."""
         await self._client.aclose()
