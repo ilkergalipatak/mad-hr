@@ -1,0 +1,5 @@
+KULLANICI SORUSU:
+{soru}
+
+BAĞLAM (yalnızca aşağıdaki maddeleri kullanarak yanıt ver):
+{baglam}

@@ -1,0 +1,33 @@
+# LLM client (OpenAI-compatible server, e.g. vLLM)
+httpx>=0.27.0
+
+# Vector store, embeddings, reranking
+chromadb>=0.5.0
+sentence-transformers>=3.0.0
+# For GPU, install a CUDA build of torch first, e.g.:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu121
+torch>=2.1.0
+
+# Document ingestion
+pdfplumber>=0.11.0
+python-docx>=1.1.0
+pytesseract>=0.3.10
+Pillow>=10.0.0
+
+# Configuration and schemas
+pydantic>=2.7.0
+pydantic-settings>=2.3.0
+
+# Direction-table derivation (ingestion step)
+pandas>=2.2.0
+
+# CLI and HTTP API
+typer>=0.12.0
+rich>=13.7.0
+fastapi>=0.111.0
+uvicorn>=0.30.0
+tqdm>=4.66.0
+
+# Tests
+pytest>=8.2.0
+pytest-asyncio>=0.23.0
