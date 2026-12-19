@@ -127,3 +127,7 @@ The tests use fake LLM responses and do not need a server. The retriever test is
 ## Citation
 
 If you use this code, please cite the paper (citation details will be added after publication).
+
+## License
+
+This project is licensed under the MIT License. See [LICENSE](LICENSE).
